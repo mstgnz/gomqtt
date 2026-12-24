@@ -6,28 +6,29 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
-
-	"github.com/golang-jwt/jwt/v5"
 )
 
-// OAuth2Provider manages OAuth2 authentication
-type OAuth2Provider struct {
-	ClientID      string
-	ClientSecret  string
-	AuthURL       string
-	TokenURL      string
-	RedirectURL   string
-	UserInfoURL   string
-	Scopes        []string
-	TokenField    string
-	UsernameField string
-}
+// TokenField values: the MQTT CONNECT field that carries the access token.
+const (
+	TokenFieldPassword = "password"
+	TokenFieldUsername = "username"
+)
 
-// OAuth2Config represents OAuth2 configuration settings
+const (
+	oauth2Timeout      = 5 * time.Second
+	maxOAuth2BodyBytes = 1 << 20
+)
+
+// errProviderRefused means that the provider answered and did not accept the token.
+var errProviderRefused = errors.New("oauth2 provider refused the token")
+
+// OAuth2Config configures the provider.
 type OAuth2Config struct {
-	Enabled       bool
 	ClientID      string
 	ClientSecret  string
 	AuthURL       string
@@ -35,202 +36,158 @@ type OAuth2Config struct {
 	RedirectURL   string
 	Scopes        []string
 	UserInfoURL   string
-	TokenField    string
-	UsernameField string
+	TokenField    string // default "password"
+	UsernameField string // default "preferred_username"
 }
 
-// NewOAuth2Provider creates a new OAuth2 authentication provider
-func NewOAuth2Provider(config OAuth2Config) *OAuth2Provider {
-	return &OAuth2Provider{
-		ClientID:      config.ClientID,
-		ClientSecret:  config.ClientSecret,
-		AuthURL:       config.AuthURL,
-		TokenURL:      config.TokenURL,
-		RedirectURL:   config.RedirectURL,
-		Scopes:        config.Scopes,
-		UserInfoURL:   config.UserInfoURL,
-		TokenField:    config.TokenField,
-		UsernameField: config.UsernameField,
+// OAuth2Provider checks access tokens at the user info endpoint of an identity provider.
+type OAuth2Provider struct {
+	OAuth2Config
+	client *http.Client
+}
+
+// NewOAuth2Provider validates the configuration.
+func NewOAuth2Provider(config OAuth2Config) (*OAuth2Provider, error) {
+	if config.TokenField == "" {
+		config.TokenField = TokenFieldPassword
 	}
+	if config.UsernameField == "" {
+		config.UsernameField = "preferred_username"
+	}
+	if config.TokenField != TokenFieldPassword && config.TokenField != TokenFieldUsername {
+		return nil, fmt.Errorf("oauth2 token_field %q is not password or username", config.TokenField)
+	}
+	if u, err := url.Parse(config.UserInfoURL); err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return nil, errors.New("oauth2 user_info_url must be an absolute URL")
+	}
+	return &OAuth2Provider{
+		OAuth2Config: config,
+		client: &http.Client{
+			Timeout: oauth2Timeout,
+			// A redirect would send the token to a host the configuration does not name.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			Transport: &http.Transport{
+				DialContext:           (&net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+				TLSHandshakeTimeout:   3 * time.Second,
+				ResponseHeaderTimeout: oauth2Timeout,
+				IdleConnTimeout:       60 * time.Second,
+				MaxIdleConns:          10,
+				MaxIdleConnsPerHost:   5,
+			},
+		},
+	}, nil
 }
 
-// ValidateOAuth2Token validates an OAuth2 token and returns user information
-func (p *OAuth2Provider) ValidateOAuth2Token(token string) (string, error) {
-	// Set a timeout for the request
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	// Create a request to the user info endpoint
+// Username asks the provider who owns the access token.
+func (p *OAuth2Provider) Username(ctx context.Context, token string) (string, error) {
+	if token == "" || strings.ContainsAny(token, "\r\n") {
+		return "", errProviderRefused
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.UserInfoURL, nil)
 	if err != nil {
-		return "", fmt.Errorf("error creating request: %w", err)
+		return "", fmt.Errorf("oauth2 user info request: %w", err)
 	}
-
-	// Add the OAuth2 token to the Authorization header
-	req.Header.Add("Authorization", "Bearer "+token)
-
-	// Send the request
-	client := &http.Client{}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("error validating token: %w", err)
-	}
-	defer resp.Body.Close()
-
-	// Check if the request was successful
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("invalid token, status code: %d", resp.StatusCode)
-	}
-
-	// Read the response body
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("error reading response body: %w", err)
-	}
-
-	// Parse the JSON response
-	var userInfo map[string]any
-	if err := json.Unmarshal(body, &userInfo); err != nil {
-		return "", fmt.Errorf("error parsing user info: %w", err)
-	}
-
-	// Extract the username
-	usernameRaw, ok := userInfo[p.UsernameField]
-	if !ok {
-		return "", fmt.Errorf("username field '%s' not found in user info", p.UsernameField)
-	}
-
-	username, ok := usernameRaw.(string)
-	if !ok {
-		return "", errors.New("username is not a string")
-	}
-
-	return username, nil
-}
-
-// GetAuthorizationURL returns the URL to redirect the user for OAuth2 authorization
-func (p *OAuth2Provider) GetAuthorizationURL(state string) string {
-	// Build the scopes string
-	scopeStr := ""
-	for i, scope := range p.Scopes {
-		if i > 0 {
-			scopeStr += " "
-		}
-		scopeStr += scope
-	}
-
-	// Construct the authorization URL
-	return fmt.Sprintf("%s?response_type=code&client_id=%s&redirect_uri=%s&scope=%s&state=%s",
-		p.AuthURL,
-		p.ClientID,
-		p.RedirectURL,
-		scopeStr,
-		state)
-}
-
-// ExchangeCodeForToken exchanges an authorization code for an access token
-func (p *OAuth2Provider) ExchangeCodeForToken(code string) (string, error) {
-	// Set up the request to exchange code for token
-	client := &http.Client{Timeout: 10 * time.Second}
-
-	// Prepare the request body
-	reqURL := fmt.Sprintf("%s?grant_type=authorization_code&code=%s&redirect_uri=%s&client_id=%s&client_secret=%s",
-		p.TokenURL,
-		code,
-		p.RedirectURL,
-		p.ClientID,
-		p.ClientSecret)
-
-	// Send the request
-	req, err := http.NewRequest(http.MethodPost, reqURL, nil)
-	if err != nil {
-		return "", fmt.Errorf("error creating token request: %w", err)
-	}
-
-	req.Header.Add("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("error exchanging code for token: %w", err)
-	}
-	defer resp.Body.Close()
-
-	// Check the response
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("error exchanging code for token, status code: %d", resp.StatusCode)
-	}
-
-	// Parse the response
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("error reading token response: %w", err)
-	}
-
-	var tokenResp map[string]any
-	if err := json.Unmarshal(body, &tokenResp); err != nil {
-		return "", fmt.Errorf("error parsing token response: %w", err)
-	}
-
-	// Extract the access token
-	accessToken, ok := tokenResp["access_token"].(string)
-	if !ok {
-		return "", errors.New("access_token not found in response")
-	}
-
-	return accessToken, nil
-}
-
-// GenerateOAuth2Token creates a JWT token for the user authenticated via OAuth2
-func (a *Auth) GenerateOAuth2Token(username, clientID string, expiration time.Duration) (string, error) {
-	claims := &Claims{
-		ClientID: clientID,
-		Username: username,
-		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(expiration)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
-			Issuer:    "gomqtt",
-		},
-	}
-
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	return token.SignedString(a.secretKey)
-}
-
-// AuthenticateOAuth2Token authenticates a user with an OAuth2 token
-func (a *Auth) AuthenticateOAuth2Token(token, clientID string, provider *OAuth2Provider) (string, error) {
-	// Validate the OAuth2 token
-	username, err := provider.ValidateOAuth2Token(token)
-	if err != nil {
+	req.Header.Set("Authorization", "Bearer "+token)
+	var info map[string]any
+	if err := p.do(req, &info); err != nil {
 		return "", err
 	}
-
-	a.mutex.Lock()
-	defer a.mutex.Unlock()
-
-	// Check if the user exists
-	user, exists := a.users[username]
-	if !exists {
-		// Create a new user if not found
-		user = &User{
-			Username:    username,
-			Password:    "", // No password for OAuth2 users
-			Permissions: []Permission{},
-			APIKeys:     []APIKey{},
-			IsAdmin:     false,
-			CreatedAt:   time.Now(),
-			LastLogin:   time.Now(),
-		}
-		a.users[username] = user
-	} else {
-		// Update last login time
-		user.LastLogin = time.Now()
+	username, _ := info[p.UsernameField].(string)
+	if validateName(username) != nil {
+		return "", fmt.Errorf("oauth2 user info has no usable %q field", p.UsernameField)
 	}
-
-	// Register the client if not already registered
-	if _, err := a.GetClient(clientID); err == ErrClientNotFound {
-		if err := a.RegisterClient(clientID, username); err != nil {
-			return "", err
-		}
-	}
-
 	return username, nil
+}
+
+// AuthorizationURL returns where the user logs in. state must be random and checked on return.
+func (p *OAuth2Provider) AuthorizationURL(state string) string {
+	query := url.Values{
+		"response_type": {"code"},
+		"client_id":     {p.ClientID},
+		"redirect_uri":  {p.RedirectURL},
+		"scope":         {strings.Join(p.Scopes, " ")},
+		"state":         {state},
+	}
+	separator := "?"
+	if strings.Contains(p.AuthURL, "?") {
+		separator = "&"
+	}
+	return p.AuthURL + separator + query.Encode()
+}
+
+// ExchangeCode trades an authorization code for an access token.
+func (p *OAuth2Provider) ExchangeCode(ctx context.Context, code string) (string, error) {
+	form := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {p.RedirectURL},
+		"client_id":     {p.ClientID},
+		"client_secret": {p.ClientSecret},
+	}
+	// The secret goes into the body: a URL ends up in access logs.
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.TokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", fmt.Errorf("oauth2 token request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	var answer struct {
+		AccessToken string `json:"access_token"`
+	}
+	if err := p.do(req, &answer); err != nil {
+		return "", err
+	}
+	if answer.AccessToken == "" {
+		return "", errors.New("oauth2 token response has no access_token")
+	}
+	return answer.AccessToken, nil
+}
+
+func (p *OAuth2Provider) do(req *http.Request, into any) error {
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("oauth2 provider: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	switch {
+	case resp.StatusCode >= 500:
+		return fmt.Errorf("oauth2 provider answered %d", resp.StatusCode)
+	case resp.StatusCode != http.StatusOK:
+		return errProviderRefused
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxOAuth2BodyBytes)).Decode(into); err != nil {
+		return fmt.Errorf("oauth2 provider answer: %w", err)
+	}
+	return nil
+}
+
+// authenticateOAuth2 logs in with an access token. claimed is the MQTT username, or empty when
+// the token came in that field. The first login creates the user without a password.
+func (a *Auth) authenticateOAuth2(ctx context.Context, claimed, token string) (User, error) {
+	username, err := a.oauth2.Username(ctx, token)
+	if errors.Is(err, errProviderRefused) {
+		return User{}, ErrInvalidCredentials
+	}
+	if err != nil {
+		return User{}, err
+	}
+	if claimed != "" && claimed != username {
+		return User{}, ErrInvalidCredentials
+	}
+	user, err := a.freshUser(ctx, username)
+	if errors.Is(err, ErrUserNotFound) {
+		user, err = a.addUser(ctx, User{Username: username})
+		if errors.Is(err, ErrUserExists) { // a parallel first login was faster
+			user, err = a.freshUser(ctx, username)
+		}
+	}
+	if err != nil {
+		return User{}, err
+	}
+	// A local account keeps its password login. Otherwise anyone who can pick the name "admin"
+	// at the provider would own the local admin.
+	if user.PasswordHash != "" {
+		return User{}, ErrInvalidCredentials
+	}
+	return a.recordLogin(ctx, user)
 }

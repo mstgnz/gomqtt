@@ -239,6 +239,11 @@ function turnOnLight(room) {
 
 ## OAuth2 Authentication Examples
 
+Read [OAuth2 authentication](auth/oauth2-authentication.md) first: with a public provider such as
+Google every account holder can log in, and an email address is a weak username. The broker needs
+`GOMQTT_AUTH_JWT_SECRET` and a database, and it has no callback page. The browser shows an error on
+the redirect; copy the `code` from the address bar.
+
 ### Google OAuth2 Integration
 
 This example shows how to configure GoMQTT to use Google OAuth2 for authentication.
@@ -266,7 +271,6 @@ Create a configuration file `config/google-oauth.json`:
     "allow_anonymous": false
   },
   "auth": {
-    "jwt_secret": "your-jwt-secret-here",
     "jwt_expires": 24,
     "oauth2": {
       "enabled": true,
@@ -452,7 +456,6 @@ Create a configuration file `config/auth0-oauth.json`:
     "allow_anonymous": false
   },
   "auth": {
-    "jwt_secret": "your-jwt-secret-here",
     "jwt_expires": 24,
     "oauth2": {
       "enabled": true,

@@ -1,0 +1,6 @@
+Run by hand to go back to v1. The broker never runs this file.
+It deletes every user, role, permission, API key, message and audit entry of v2.
+
+DROP TABLE gomqtt_audit_logs, gomqtt_clients, gomqtt_retained, gomqtt_messages,
+    gomqtt_api_keys, gomqtt_user_roles, gomqtt_role_permissions, gomqtt_roles,
+    gomqtt_permissions, gomqtt_users, gomqtt_schema_migrations;

@@ -97,9 +97,7 @@ func TestUnregisterPlugin(t *testing.T) {
 	registry := NewPluginRegistry()
 	p := NewPlugin("test", "test plugin", "1.0", "tester")
 
-	registry.Register(p)
-
-	err := registry.Unregister("test")
+	err := errors.Join(registry.Register(p), registry.Unregister("test"))
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
@@ -135,8 +133,9 @@ func TestTriggerEvent(t *testing.T) {
 		return nil
 	})
 
-	registry.Register(p1)
-	registry.Register(p2)
+	if err := errors.Join(registry.Register(p1), registry.Register(p2)); err != nil {
+		t.Fatal(err)
+	}
 
 	ctx := &Context{
 		Event:     EventClientConnect,
@@ -168,7 +167,9 @@ func TestTriggerEventWithError(t *testing.T) {
 		return expectedErr
 	})
 
-	registry.Register(p)
+	if err := registry.Register(p); err != nil {
+		t.Fatal(err)
+	}
 
 	ctx := &Context{
 		Event: EventClientConnect,
@@ -215,7 +216,9 @@ func TestContextProperties(t *testing.T) {
 		return nil
 	})
 
-	registry.Register(p)
+	if err := registry.Register(p); err != nil {
+		t.Fatal(err)
+	}
 
 	errs := registry.TriggerEvent(ctx)
 	if len(errs) != 0 {

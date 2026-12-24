@@ -30,5 +30,14 @@ config.local.json
 # Generated
 web/static/dist/
 
+# Secrets: scripts/generate-certs.sh writes private keys
 .env
+certs/
+*.key
+*.pem
+
 .DS_Store
+
+# Local agent configuration, never committed to this public repository
+CLAUDE.md
+.claude/

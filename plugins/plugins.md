@@ -1,5 +1,11 @@
 # 🔌 GoMQTT Plugin System
 
+> Only the webhook plugin is connected to the broker. Its settings are in the
+> [configuration guide](../configuration.md#pluginswebhook). The broker does not start with a
+> configuration file that has the other settings on this page, and it does not load the other
+> plugins or `.so` files. More pages with the
+> same limit: [the plugins one by one](README.md) and [DoS protection](dos_protection/README.md).
+
 GoMQTT features a flexible plugin system that allows you to extend the broker's functionality. This document explains how to use and develop plugins for GoMQTT.
 
 ## Plugin Overview
@@ -91,8 +97,7 @@ The webhook plugin sends HTTP requests when messages are published to specific t
         "headers": {
           "Authorization": "Bearer your-token",
           "Content-Type": "application/json"
-        },
-        "template": "{\"topic\":\"{{.Topic}}\",\"payload\":{{.Payload}},\"qos\":{{.QoS}},\"timestamp\":\"{{.Timestamp}}\"}"
+        }
       }
     ],
     "timeout": 5,
@@ -108,7 +113,6 @@ The webhook plugin sends HTTP requests when messages are published to specific t
   - `qos`: Minimum QoS level to trigger the webhook
   - `method`: HTTP method (GET, POST, PUT, etc.)
   - `headers`: HTTP headers to include
-  - `template`: Message template (using Go template syntax)
 - `timeout`: Request timeout in seconds
 - `retry_count`: Number of retry attempts for failed requests
 - `retry_interval`: Interval between retries in seconds
@@ -170,7 +174,6 @@ The DoS protection plugin provides advanced protection against denial of service
   "dos_protection": {
     "enabled": true,
     "connection_rate": 20,
-    "connection_burst": 30,
     "publish_rate": 100,
     "subscribe_rate": 30,
     "byte_rate": 1048576,
@@ -178,7 +181,6 @@ The DoS protection plugin provides advanced protection against denial of service
     "ip_whitelist": ["127.0.0.1", "192.168.0.0/24"],
     "max_connections_per_ip": 10,
     "temporary_ban_duration": "5m",
-    "failed_auth_threshold": 3,
     "connection_flood_interval": "10s",
     "connection_flood_count": 30,
     "global_connection_rate": 200,
@@ -190,7 +192,6 @@ The DoS protection plugin provides advanced protection against denial of service
 ```
 
 - `connection_rate`: Maximum connection attempts per IP in window
-- `connection_burst`: Maximum burst of connections allowed
 - `publish_rate`: Maximum publish messages per client in window
 - `subscribe_rate`: Maximum subscribe requests per client in window
 - `byte_rate`: Maximum bytes per client in window
@@ -198,7 +199,6 @@ The DoS protection plugin provides advanced protection against denial of service
 - `ip_whitelist`: IP addresses/CIDR ranges exempt from protection
 - `max_connections_per_ip`: Maximum concurrent connections per IP
 - `temporary_ban_duration`: Duration for temporary bans
-- `failed_auth_threshold`: Failed authentication attempts before ban
 - `connection_flood_interval`: Time window for connection flood detection
 - `connection_flood_count`: Connections in interval to trigger flood protection
 - `global_connection_rate`: Global limit for connections across all IPs

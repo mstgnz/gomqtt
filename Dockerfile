@@ -1,18 +1,18 @@
-FROM golang:1.24-alpine AS builder
-WORKDIR /app
-COPY go.mod ./
+FROM golang:1.27.5-alpine AS builder
+WORKDIR /src
+COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o gomqtt ./cmd/main.go
+RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/gomqtt ./cmd
 
-FROM alpine:latest
-RUN apk --no-cache add ca-certificates
+FROM alpine:3.22
+RUN apk --no-cache add ca-certificates tzdata \
+    && adduser -D -H -u 10001 gomqtt
 WORKDIR /app
-COPY --from=builder /app/ /app/
-RUN mkdir -p /app/plugins
+COPY --from=builder /out/gomqtt ./gomqtt
+COPY config/default.json config/roles.json ./config/
+USER gomqtt
 
-EXPOSE 1883
-EXPOSE 8080
-EXPOSE 8081
+EXPOSE 1883 8080 8081 9001
 
-ENTRYPOINT ["/app/gomqtt"] 
+ENTRYPOINT ["/app/gomqtt"]

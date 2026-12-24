@@ -1,33 +1,24 @@
 package metrics
 
 import (
+	"context"
 	"runtime"
 	"time"
 )
 
-// StartSystemMetricsCollector starts a goroutine that periodically collects system metrics
-func StartSystemMetricsCollector(interval time.Duration) {
-	go func() {
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-
-		for range ticker.C {
-			updateSystemMetrics()
+// CollectSystemMetrics updates the memory gauge until ctx ends. The CPU time of the process is
+// in process_cpu_seconds_total, which the Prometheus client exports itself.
+func CollectSystemMetrics(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		var stats runtime.MemStats
+		runtime.ReadMemStats(&stats)
+		SystemMemoryUsage.Set(float64(stats.Alloc))
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
 		}
-	}()
-}
-
-// updateSystemMetrics updates CPU and memory usage metrics
-func updateSystemMetrics() {
-	// Update memory metrics using the runtime package
-	var memStats runtime.MemStats
-	runtime.ReadMemStats(&memStats)
-
-	// Update memory usage (Alloc shows current heap memory allocated)
-	SystemMemoryUsage.Set(float64(memStats.Alloc))
-
-	// CPU metrics from runtime are not directly available in Go
-	// This is a simplified version that uses goroutines count as indicator
-	// For accurate CPU usage, you'd typically use a package like gopsutil
-	SystemCPUUsage.Set(float64(runtime.NumGoroutine()))
+	}
 }

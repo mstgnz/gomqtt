@@ -2,7 +2,6 @@ package mqtt
 
 import (
 	"bytes"
-	"io"
 	"testing"
 )
 
@@ -48,7 +47,6 @@ func BenchmarkDecodeConnectPacket(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		reader := bytes.NewReader(data)
 		_, _ = ReadPacket(reader)
-		reader.Seek(0, io.SeekStart)
 	}
 }
 
@@ -62,7 +60,6 @@ func BenchmarkDecodePublishPacket(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		reader := bytes.NewReader(data)
 		_, _ = ReadPacket(reader)
-		reader.Seek(0, io.SeekStart)
 	}
 }
 
@@ -77,7 +74,6 @@ func BenchmarkDecodeSubscribePacket(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		reader := bytes.NewReader(data)
 		_, _ = ReadPacket(reader)
-		reader.Seek(0, io.SeekStart)
 	}
 }
 

@@ -1,19 +1,12 @@
 /*
-Package admin provides a web-based administration interface for the GoMQTT broker.
+Package admin provides the web panel of the broker.
 
-The admin panel offers a user-friendly dashboard with the following features:
-  - Real-time broker statistics and monitoring
-  - Connected client management
-  - Message flow visualization
-  - Topic explorer
-  - User and permission management
-  - Configuration settings
+The panel is read-only. It shows statistics, connected clients, the message history, the audit
+log and the configuration without its secrets. Users, roles and permissions are managed through
+the REST API.
 
-The web interface is built using Go templates with HTMX for dynamic content updates
-without requiring a JavaScript framework. The admin panel is designed to be lightweight
-and responsive, making it suitable for both desktop and mobile browsers.
-
-The admin panel is accessible by default on port 8080 and includes authentication
-to prevent unauthorized access to broker management features.
+Only users with admin rights can log in. The pages are rendered on the server, use no JavaScript
+and load nothing from other hosts. The session cookie is marked Secure, so a browser keeps it only
+over HTTPS or on localhost.
 */
 package admin

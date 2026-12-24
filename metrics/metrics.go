@@ -92,11 +92,6 @@ var (
 		Help: "The current memory usage in bytes",
 	})
 
-	SystemCPUUsage = promauto.NewGauge(prometheus.GaugeOpts{
-		Name: "gomqtt_system_cpu_percent",
-		Help: "The current CPU usage percentage",
-	})
-
 	// Authentication metrics
 	AuthSuccess = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "gomqtt_auth_success_total",

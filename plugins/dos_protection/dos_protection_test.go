@@ -1,262 +1,212 @@
 package dos_protection
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/mstgnz/gomqtt/plugin"
 )
 
-func TestDoSProtectionPlugin(t *testing.T) {
-	// Create plugin
+type clock struct{ t time.Time }
+
+func (c *clock) now() time.Time          { return c.t }
+func (c *clock) advance(d time.Duration) { c.t = c.t.Add(d) }
+
+func start(t *testing.T, config DoSConfig) (*DoSProtectionPlugin, *clock) {
+	t.Helper()
 	p := NewDoSProtectionPlugin()
-
-	// Create test config
-	config := &DoSConfig{
-		ConnectionRate:          10,
-		PublishRate:             50,
-		SubscribeRate:           20,
-		ByteRate:                1024 * 1024, // 1MB
-		WindowSize:              60,
-		IPWhitelist:             []string{"127.0.0.1", "192.168.0.0/24"},
-		MaxConnectionsPerIP:     5,
-		TemporaryBanDuration:    2 * time.Minute,
-		FailedAuthThreshold:     3,
-		ConnectionFloodInterval: 5 * time.Second,
-		ConnectionFloodCount:    20,
-		GlobalConnectionRate:    100,
-		ProgressiveBanEnabled:   true,
-		MaxBanDuration:          time.Hour,
-		EnableLogging:           false,
+	c := &clock{t: time.Unix(1_800_000_000, 0)}
+	p.now = c.now
+	if err := p.Initialize(&config); err != nil {
+		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = p.Shutdown() })
+	return p, c
+}
 
-	// Initialize plugin
-	err := p.Initialize(config)
-	if err != nil {
-		t.Fatalf("Failed to initialize plugin: %v", err)
-	}
+func event(clientID, ip, connectionID string) *plugin.Context {
+	return &plugin.Context{ClientID: clientID, Properties: map[string]any{
+		plugin.PropertyIP: ip, plugin.PropertyConnectionID: connectionID,
+	}}
+}
 
-	// Test whitelist functionality
-	if !p.isWhitelisted("127.0.0.1") {
-		t.Error("Expected 127.0.0.1 to be whitelisted")
-	}
-
-	if !p.isWhitelisted("192.168.0.10") {
-		t.Error("Expected 192.168.0.10 to be whitelisted")
-	}
-
-	if p.isWhitelisted("10.0.0.1") {
-		t.Error("Expected 10.0.0.1 to not be whitelisted")
-	}
-
-	// Test IP banning
-	p.banIP("10.0.0.1")
-	if !p.isIPBanned("10.0.0.1") {
-		t.Error("Expected 10.0.0.1 to be banned")
-	}
-
-	// Test client banning
-	p.banClient("test-client")
-	if !p.isClientBanned("test-client") {
-		t.Error("Expected test-client to be banned")
-	}
-
-	// Test client connection handling
-	ctx := &plugin.Context{
-		Event:      plugin.EventClientConnect,
-		ClientID:   "test-client2",
-		Properties: map[string]any{"ip": "8.8.8.8"},
-	}
-
-	// First connection from this IP should be allowed
-	err = p.handleClientConnect(ctx)
-	if err != nil {
-		t.Errorf("First connection should be allowed, got error: %v", err)
-	}
-
-	// Test that banned client is rejected
-	ctx.ClientID = "test-client"
-	err = p.handleClientConnect(ctx)
-	if err == nil {
-		t.Error("Expected banned client to be rejected")
-	}
-
-	// Test client disconnection
-	ctx.ClientID = "test-client2"
-	err = p.handleClientDisconnect(ctx)
-	if err != nil {
-		t.Errorf("Client disconnect failed: %v", err)
-	}
-
-	// Test cleanup of expired bans (by directly manipulating the ban expiry)
-	p.mutex.Lock()
-	p.bannedIPs["10.0.0.2"] = time.Now().Add(-time.Minute)           // Already expired
-	p.bannedClients["expired-client"] = time.Now().Add(-time.Minute) // Already expired
-	p.mutex.Unlock()
-
-	// Run cleanup
-	p.cleanupExpiredBans()
-
-	// Check if expired bans were cleaned up
-	if p.isIPBanned("10.0.0.2") {
-		t.Error("Expected expired IP ban to be cleaned up")
-	}
-
-	if p.isClientBanned("expired-client") {
-		t.Error("Expected expired client ban to be cleaned up")
-	}
-
-	// Test progressive banning
-	p.banIP("10.0.0.3")
-	p.banIP("10.0.0.3") // Second ban should be longer
-
-	// Test tracker cleanup
-	p.mutex.Lock()
-	// Add an inactive tracker that should be cleaned up
-	p.ipTrackers["10.0.0.99"] = &IPTracker{
-		lastConnectionTime: time.Now().Add(-time.Hour),
-		connectionCount:    0,
-		clientIDs:          make(map[string]struct{}),
-	}
-	p.clientTrackers["inactive-client"] = &ClientTracker{
-		lastActivity:    time.Now().Add(-time.Hour),
-		connectionCount: 0,
-		connections:     make(map[string]struct{}),
-	}
-	p.mutex.Unlock()
-
-	// Run cleanup
-	p.cleanupInactiveTrackers()
-
-	// Check that inactive trackers were cleaned up
-	p.mutex.RLock()
-	_, ipExists := p.ipTrackers["10.0.0.99"]
-	_, clientExists := p.clientTrackers["inactive-client"]
-	p.mutex.RUnlock()
-
-	if ipExists {
-		t.Error("Expected inactive IP tracker to be cleaned up")
-	}
-
-	if clientExists {
-		t.Error("Expected inactive client tracker to be cleaned up")
-	}
-
-	// Test message publish handling
-	pubCtx := &plugin.Context{
-		Event:      plugin.EventMessagePublish,
-		ClientID:   "publisher-client",
-		Properties: map[string]any{"message_rate": 40}, // Below limit
-	}
-
-	// This publish should be allowed (below rate limit)
-	err = p.handleMessagePublish(pubCtx)
-	if err != nil {
-		t.Errorf("Expected publish to be allowed, got error: %v", err)
-	}
-
-	// Exceed publish rate
-	pubCtx.Properties["message_rate"] = 60 // Above limit
-	err = p.handleMessagePublish(pubCtx)
-	if err == nil {
-		t.Error("Expected error for exceeding publish rate")
-	}
-
-	// Test subscribe handling
-	subCtx := &plugin.Context{
-		Event:      plugin.EventSubscribe,
-		ClientID:   "subscriber-client",
-		Properties: map[string]any{"subscribe_rate": 15}, // Below limit
-	}
-
-	// This subscribe should be allowed (below rate limit)
-	err = p.handleSubscribe(subCtx)
-	if err != nil {
-		t.Errorf("Expected subscribe to be allowed, got error: %v", err)
-	}
-
-	// Exceed subscribe rate
-	subCtx.Properties["subscribe_rate"] = 30 // Above limit
-	err = p.handleSubscribe(subCtx)
-	if err == nil {
-		t.Error("Expected error for exceeding subscribe rate")
-	}
-
-	// Test connection flooding detection
-	floodCtx := &plugin.Context{
-		Event:      plugin.EventClientConnect,
-		ClientID:   "flood-client",
-		Properties: map[string]any{"ip": "192.168.1.100"}, // Not whitelisted
-	}
-
-	// Simulate connection flood by directly adding connections
-	p.mutex.Lock()
-	ipTracker, exists := p.ipTrackers["192.168.1.100"]
-	if !exists {
-		ipTracker = &IPTracker{
-			lastConnectionTime: time.Now(),
-			clientIDs:          make(map[string]struct{}),
-			recentConnections:  make([]time.Time, 0),
+// The old code took the same lock twice here and hung the first connection.
+func TestConnectDoesNotDeadlock(t *testing.T) {
+	p, _ := start(t, DoSConfig{ConnectionFloodCount: 5, ConnectionRate: 100})
+	done := make(chan error, 1)
+	go func() { done <- p.handleClientConnect(event("c", "8.8.8.8", "1")) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
 		}
-		p.ipTrackers["192.168.1.100"] = ipTracker
+	case <-time.After(3 * time.Second):
+		t.Fatal("connect handler hung")
 	}
-
-	// Add enough connections to trigger flood detection
-	now := time.Now()
-	for i := 0; i < config.ConnectionFloodCount+1; i++ {
-		ipTracker.recentConnections = append(ipTracker.recentConnections, now)
-	}
-	p.mutex.Unlock()
-
-	// This should trigger flood detection and ban
-	err = p.handleClientConnect(floodCtx)
-	if err == nil {
-		t.Error("Expected connection to be rejected due to flooding")
-	}
-
-	// Clean up
-	p.Shutdown()
 }
 
-func TestDoSProtectionInitDefaults(t *testing.T) {
-	// Test that default values are set correctly
-	p := NewDoSProtectionPlugin()
-
-	// Empty config with no values set
-	config := &DoSConfig{}
-
-	err := p.Initialize(config)
-	if err != nil {
-		t.Fatalf("Failed to initialize plugin: %v", err)
+// The old code unlocked twice when the third violation led to a ban, which ends the process.
+func TestThirdViolationBansTheClient(t *testing.T) {
+	p, c := start(t, DoSConfig{PublishRate: 2, TemporaryBanDuration: time.Minute, WindowSize: 10})
+	pub := event("noisy", "8.8.8.8", "1")
+	for i, wantErr := range []bool{false, false, true, true, true} {
+		if err := p.handleMessagePublish(pub); (err != nil) != wantErr {
+			t.Fatalf("publish %d: err = %v, want error %v", i+1, err, wantErr)
+		}
 	}
-
-	// Check default values
-	if p.config.WindowSize != 60 {
-		t.Errorf("Expected default WindowSize=60, got %d", p.config.WindowSize)
+	c.advance(11 * time.Second) // a new window, but the ban is still running
+	if p.handleMessagePublish(pub) == nil || p.handleSubscribe(pub) == nil || p.handleClientConnect(pub) == nil {
+		t.Fatal("banned client was allowed")
 	}
-
-	if p.config.TemporaryBanDuration != 5*time.Minute {
-		t.Errorf("Expected default TemporaryBanDuration=5min, got %v", p.config.TemporaryBanDuration)
+	if err := p.handleMessagePublish(event("quiet", "8.8.8.8", "2")); err != nil {
+		t.Fatalf("another client was hit by the ban: %v", err)
 	}
-
-	if p.config.ConnectionFloodInterval != 10*time.Second {
-		t.Errorf("Expected default ConnectionFloodInterval=10s, got %v", p.config.ConnectionFloodInterval)
+	c.advance(time.Minute)
+	if err := p.handleMessagePublish(pub); err != nil {
+		t.Fatalf("ban did not end: %v", err)
 	}
-
-	if p.config.MaxBanDuration != 24*time.Hour {
-		t.Errorf("Expected default MaxBanDuration=24h, got %v", p.config.MaxBanDuration)
-	}
-
-	// Clean up
-	p.Shutdown()
 }
 
-func TestInvalidConfiguration(t *testing.T) {
-	p := NewDoSProtectionPlugin()
+func TestSubscribeAndByteRate(t *testing.T) {
+	p, c := start(t, DoSConfig{SubscribeRate: 1, ByteRate: 10, WindowSize: 10})
+	ctx := event("c", "8.8.8.8", "1")
+	if p.handleSubscribe(ctx) != nil || p.handleSubscribe(ctx) == nil {
+		t.Fatal("subscribe limit is not 1")
+	}
+	ctx.Payload = make([]byte, 6)
+	if p.handleMessagePublish(ctx) != nil || p.handleMessagePublish(ctx) == nil {
+		t.Fatal("byte limit is not 10")
+	}
+	c.advance(10 * time.Second)
+	if err := p.handleSubscribe(ctx); err != nil {
+		t.Fatalf("new window: %v", err)
+	}
+}
 
-	// Pass invalid config type
-	err := p.Initialize("invalid")
-	if err == nil {
-		t.Error("Expected error for invalid configuration type")
+func TestConnectionLimits(t *testing.T) {
+	t.Run("flood bans the address", func(t *testing.T) {
+		p, _ := start(t, DoSConfig{ConnectionFloodCount: 2})
+		for i := range 2 {
+			if err := p.handleClientConnect(event("c", "8.8.8.8", fmt.Sprint(i))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if p.handleClientConnect(event("c", "8.8.8.8", "3")) == nil {
+			t.Fatal("flood allowed")
+		}
+		if err := p.handleClientConnect(event("c", "8.8.4.4", "4")); err != nil {
+			t.Fatalf("other address: %v", err)
+		}
+	})
+	t.Run("open connections per address", func(t *testing.T) {
+		p, _ := start(t, DoSConfig{MaxConnectionsPerIP: 1})
+		first := event("c", "8.8.8.8", "1")
+		if err := p.handleClientConnect(first); err != nil {
+			t.Fatal(err)
+		}
+		refused := event("c", "8.8.8.8", "2")
+		if p.handleClientConnect(refused) == nil {
+			t.Fatal("second connection allowed")
+		}
+		// The end of a refused connection must not free the slot of an open one.
+		_ = p.handleClientDisconnect(refused)
+		if p.handleClientConnect(event("c", "8.8.8.8", "3")) == nil {
+			t.Fatal("slot was freed by a refused connection")
+		}
+		_ = p.handleClientDisconnect(first)
+		if err := p.handleClientConnect(event("c", "8.8.8.8", "4")); err != nil {
+			t.Fatalf("slot not freed: %v", err)
+		}
+	})
+	t.Run("rate and global rate", func(t *testing.T) {
+		p, _ := start(t, DoSConfig{ConnectionRate: 1})
+		_ = p.handleClientConnect(event("c", "8.8.8.8", "1"))
+		if p.handleClientConnect(event("c", "8.8.8.8", "2")) == nil {
+			t.Fatal("rate not enforced")
+		}
+		p, _ = start(t, DoSConfig{GlobalConnectionRate: 1})
+		_ = p.handleClientConnect(event("a", "1.1.1.1", "1"))
+		if p.handleClientConnect(event("b", "2.2.2.2", "2")) == nil {
+			t.Fatal("global rate not enforced")
+		}
+	})
+}
+
+func TestWhitelist(t *testing.T) {
+	p, _ := start(t, DoSConfig{ConnectionRate: 1, PublishRate: 1, IPWhitelist: []string{"127.0.0.1", "10.1.0.0/16"}})
+	for _, ip := range []string{"127.0.0.1", "10.1.2.3", "::ffff:127.0.0.1"} {
+		for i := range 5 {
+			ctx := event("c", ip, fmt.Sprint(ip, i))
+			if err := p.handleClientConnect(ctx); err != nil {
+				t.Fatalf("%s: %v", ip, err)
+			}
+			if err := p.handleMessagePublish(ctx); err != nil {
+				t.Fatalf("%s: %v", ip, err)
+			}
+		}
+	}
+	if err := NewDoSProtectionPlugin().Initialize(&DoSConfig{IPWhitelist: []string{"10.0.0"}}); err == nil {
+		t.Fatal("invalid whitelist entry accepted")
+	}
+}
+
+func TestProgressiveBanDoublesUpToTheMaximum(t *testing.T) {
+	p, c := start(t, DoSConfig{ProgressiveBanEnabled: true, TemporaryBanDuration: time.Minute, MaxBanDuration: 5 * time.Minute})
+	tr := &tracker{}
+	for i, want := range []time.Duration{1, 2, 4, 5, 5} {
+		p.ban(tr, "ip", "x", c.now())
+		if got := tr.bannedUntil.Sub(c.now()); got != want*time.Minute {
+			t.Errorf("ban %d lasts %v, want %v", i+1, got, want*time.Minute)
+		}
+	}
+	tr.bans = 1 << 20
+	p.ban(tr, "ip", "x", c.now())
+	if got := tr.bannedUntil.Sub(c.now()); got != 5*time.Minute {
+		t.Errorf("many bans: %v", got)
+	}
+}
+
+func TestCleanupForgetsIdleTrackersOnly(t *testing.T) {
+	p, c := start(t, DoSConfig{WindowSize: 10})
+	_ = p.handleClientConnect(event("open", "1.1.1.1", "1"))
+	_ = p.handleMessagePublish(event("idle", "2.2.2.2", "2"))
+	c.advance(time.Minute)
+	p.cleanup()
+	if _, ok := p.clients["idle"]; ok {
+		t.Error("idle client is still tracked")
+	}
+	if _, ok := p.clients["open"]; !ok {
+		t.Error("connected client was forgotten")
+	}
+}
+
+func TestConcurrentEvents(t *testing.T) {
+	p, _ := start(t, DoSConfig{PublishRate: 5, ConnectionFloodCount: 5, SubscribeRate: 5})
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Go(func() {
+			ctx := event("same", "8.8.8.8", fmt.Sprint(i))
+			for range 20 {
+				_ = p.handleClientConnect(ctx)
+				_ = p.handleMessagePublish(ctx)
+				_ = p.handleSubscribe(ctx)
+				p.cleanup()
+				_ = p.handleClientDisconnect(ctx)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestDefaultsAndInvalidConfig(t *testing.T) {
+	p, _ := start(t, DoSConfig{})
+	if p.config.WindowSize != 60 || p.config.TemporaryBanDuration != 5*time.Minute ||
+		p.config.ConnectionFloodInterval != 10*time.Second || p.config.MaxBanDuration != 24*time.Hour {
+		t.Errorf("defaults = %+v", p.config)
+	}
+	if NewDoSProtectionPlugin().Initialize("invalid") == nil {
+		t.Error("wrong configuration type accepted")
 	}
 }

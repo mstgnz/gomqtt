@@ -1,1247 +1,569 @@
-title: GoMQTT REST API
-description: |
-  API documentation for GoMQTT, a modern MQTT broker.
-  This API provides endpoints for managing clients, messages, users, permissions, and roles.
-primaryColor: "#0096FF"
-logo: /assets/logo.svg
-metadata:
-  version: 1.0.0
-  author: GoMQTT Team
-  website: https://github.com/mstgnz/gomqtt
-  contact:
-    name: GoMQTT Team
-    url: https://github.com/mstgnz/gomqtt
-navigation:
-  - group: Getting Started
-    items:
-      - title: Introduction
-        content: api-docs.md
-  - group: API Reference
-    items:
-      - title: API Endpoints
-        spec: main
-  - group: Endpoints
-    items:
-      - title: Authentication
-        spec: main
-        filter: tag:Authentication
-      - title: Clients
-        spec: main
-        filter: tag:Clients
-      - title: Messages
-        spec: main
-        filter: tag:Messages
-      - title: Users
-        spec: main
-        filter: tag:Users
-      - title: Permissions
-        spec: main
-        filter: tag:Permissions
-      - title: Roles
-        spec: main
-        filter: tag:Roles
-      - title: History
-        spec: main
-        filter: tag:History
-      - title: System
-        spec: main
-        filter: tag:System
-customization:
-  theme:
-    codeBlock:
-      defaultLanguage: json
-    typography:
-      fontFamily: Inter, system-ui, sans-serif
-    colors:
-      primary:
-        main: "#0096FF"
-      success:
-        main: "#00C853"
-      error:
-        main: "#FF5252"
-      accent:
-        main: "#536DFE"
-    sidebar:
-      width: 260px
-    logo:
-      maxWidth: 150px
-  favicon: https://via.placeholder.com/32x32/0096FF/FFFFFF?text=G
-development:
-  port: 8080 
-
-openapi: 3.0.0
+openapi: 3.0.3
 info:
   title: GoMQTT API
+  version: 2.0.0
   description: |
-    REST API for managing GoMQTT, a modern MQTT broker.
-    This API provides endpoints for managing clients, messages, users, permissions, and roles.
-  version: 1.0.0
-  contact:
-    name: GoMQTT Team
-    url: https://github.com/mstgnz/gomqtt
-x-scalar:
-  title: GoMQTT REST API
-  logo: /assets/logo.svg
-  theme:
-    colors:
-      primary:
-        main: "#0096FF"
-      success:
-        main: "#00C853"
-      error:
-        main: "#FF5252"
-      accent:
-        main: "#536DFE"
-    sidebar:
-      width: 260px
-    typography:
-      fontFamily: Inter, system-ui, sans-serif
-    codeBlock:
-      defaultLanguage: json
-    logo:
-      maxWidth: 150px
-  favicon: https://via.placeholder.com/32x32/0096FF/FFFFFF?text=G
-  navigation:
-    - group: Getting Started
-      items:
-        - title: Introduction
-          content: |
-            # GoMQTT REST API
-            
-            This is the API documentation for GoMQTT, a modern MQTT broker.
-            The API provides endpoints for managing clients, messages, users, permissions, and roles.
-            
-            ## Authentication
-            
-            Most API endpoints require authentication using a JWT token.
-            To obtain a token, use the `/api/login` endpoint with valid credentials.
-            Include the token in the `Authorization` header as `Bearer <token>` for authenticated requests.
-    - group: Endpoints
-      items:
-        - title: Authentication
-          operationIds:
-            - login
-        - title: Clients
-          operationIds:
-            - listClients
-            - getClient
-        - title: Messages
-          operationIds:
-            - listMessages
-            - publishMessage
-        - title: Users
-          operationIds:
-            - listUsers
-            - createUser
-            - getUser
-            - deleteUser
-        - title: Permissions
-          operationIds:
-            - listPermissions
-            - createPermission
-            - getUserPermissions
-            - deletePermission
-        - title: Roles
-          operationIds:
-            - listRoles
-            - createRole
-            - getRole
-            - updateRole
-            - deleteRole
-            - assignRoleToUser
-            - removeRoleFromUser
-            - getUserRoles
-        - title: History
-          operationIds:
-            - getMessageHistory
-            - getMessageTopics
-            - getTopicHistory
-            - getClientHistory
-        - title: System
-          operationIds:
-            - apiRoot
-            - healthCheck
+    REST API of the GoMQTT broker.
+
+    Log in with `/api/login` and send the token as `Authorization: Bearer TOKEN`. A route marked
+    "Admin" answers 403 to other users. Every error is a JSON object with `error` and `request_id`.
 servers:
-  - url: http://localhost:8080
-    description: Development server
+  - url: /
+security:
+  - bearerAuth: []
 tags:
-  - name: Authentication
-    description: Authentication endpoints
-  - name: Clients
-    description: MQTT client management
-  - name: Messages
-    description: MQTT message management
-  - name: Users
-    description: User management
-  - name: Permissions
-    description: Permission management
-  - name: Roles
-    description: Role-based access control (RBAC)
-  - name: History
-    description: Message history
   - name: System
-    description: System operations
+  - name: Messages
+  - name: Clients
+  - name: Users
+  - name: Permissions
+  - name: Roles
+  - name: Audit
 
 paths:
   /:
     get:
-      operationId: apiRoot
-      summary: API root
-      description: Basic information about the API
-      tags:
-        - System
+      summary: This documentation
+      tags: [System]
+      security: []
       responses:
-        '200':
-          description: Basic API information
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  message:
-                    type: string
-                  version:
-                    type: string
-
+        '200': { description: HTML page }
+  /scalar.yaml:
+    get:
+      summary: This specification
+      tags: [System]
+      security: []
+      responses:
+        '200': { description: OpenAPI document }
   /health:
     get:
-      operationId: healthCheck
-      summary: Health check
-      description: Checks the health of all system components
-      tags:
-        - System
+      summary: Health of the broker and its database
+      tags: [System]
+      security: []
       responses:
-        '200':
-          description: Health status of all components
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  status:
-                    type: string
-                    enum: [ok, degraded]
-                  timestamp:
-                    type: string
-                    format: date-time
-                  services:
-                    type: object
-                    additionalProperties:
-                      type: object
-                      properties:
-                        status:
-                          type: string
-                          enum: [ok, error, unknown]
-                        message:
-                          type: string
-
+        '200': { description: The broker works }
+        '503': { description: The database does not answer }
   /api/login:
     post:
-      operationId: login
-      summary: Login
-      description: Authenticate to get an access token
-      tags:
-        - Authentication
+      summary: Get a token
+      tags: [System]
+      security: []
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required:
-                - username
-                - password
+              required: [username, password]
               properties:
-                username:
-                  type: string
-                password:
-                  type: string
+                username: { type: string }
+                password: { type: string }
       responses:
         '200':
-          description: Successful login
+          description: The token
           content:
             application/json:
               schema:
                 type: object
                 properties:
-                  token:
-                    type: string
-                  expires_at:
-                    type: string
-                    format: date-time
-        '401':
-          description: Invalid credentials
-
-  /api/clients:
-    get:
-      operationId: listClients
-      summary: List clients
-      description: Get a list of all connected MQTT clients
-      tags:
-        - Clients
-      security:
-        - bearerAuth: []
-      responses:
-        '200':
-          description: List of clients
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/Client'
-        '401':
-          description: Unauthorized
-
-  /api/clients/{clientID}:
-    get:
-      operationId: getClient
-      summary: Get client
-      description: Get details for a specific MQTT client
-      tags:
-        - Clients
-      security:
-        - bearerAuth: []
-      parameters:
-        - name: clientID
-          in: path
-          required: true
-          schema:
-            type: string
-          description: The client ID
-      responses:
-        '200':
-          description: Client details
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Client'
-        '401':
-          description: Unauthorized
-        '404':
-          description: Client not found
-
-  /api/messages:
-    get:
-      operationId: listMessages
-      summary: List messages
-      description: Get a list of messages with optional filtering
-      tags:
-        - Messages
-      security:
-        - bearerAuth: []
-      responses:
-        '200':
-          description: List of messages
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/Message'
-        '401':
-          description: Unauthorized
+                  token: { type: string }
+                  expires_in: { type: integer, description: Seconds }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { description: Too many attempts from this address }
 
   /api/publish:
     post:
-      operationId: publishMessage
-      summary: Publish message
-      description: Publish a message to a specific topic
-      tags:
-        - Messages
-      security:
-        - bearerAuth: []
+      summary: Publish a message
+      description: The user needs write access to the topic.
+      tags: [Messages]
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required:
-                - topic
-                - payload
+              required: [topic, payload]
               properties:
-                topic:
-                  type: string
-                  description: Topic to publish to
-                payload:
-                  type: string
-                  description: Message content
-                qos:
-                  type: integer
-                  enum: [0, 1, 2]
-                  default: 0
-                  description: Quality of Service
-                retain:
-                  type: boolean
-                  default: false
-                  description: Whether to retain message
+                topic: { type: string, description: Topic name without wildcards }
+                payload: { description: A string is sent as text. Every other value is sent as JSON. }
+                qos: { type: integer, enum: [0, 1, 2], default: 0 }
+                retained: { type: boolean, default: false }
       responses:
-        '200':
-          description: Message published successfully
-        '401':
-          description: Unauthorized
-        '403':
-          description: Insufficient permissions for topic
-
-  /api/permissions:
+        '200': { description: Published }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/messages:
     get:
-      operationId: listPermissions
-      summary: List permissions
-      description: Get a list of all permissions
-      tags:
-        - Permissions
-      security:
-        - bearerAuth: []
+      summary: Message history (Admin)
+      tags: [Messages]
+      parameters:
+        - { name: topic, in: query, schema: { type: string }, description: Topic filter }
+        - { name: client_id, in: query, schema: { type: string } }
+        - $ref: '#/components/parameters/from'
+        - $ref: '#/components/parameters/to'
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/offset'
+      responses: &messages
+        '200':
+          description: One page, newest first
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MessagePage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/history:
+    get:
+      summary: Message history, same as /api/messages (Admin)
+      tags: [Messages]
+      parameters:
+        - { name: topic, in: query, schema: { type: string }, description: Topic filter }
+        - { name: client_id, in: query, schema: { type: string } }
+        - $ref: '#/components/parameters/from'
+        - $ref: '#/components/parameters/to'
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/offset'
+      responses: *messages
+  /api/history/topics/{topic}:
+    get:
+      summary: Message history of a topic (Admin)
+      tags: [Messages]
+      parameters:
+        - { name: topic, in: path, required: true, schema: { type: string }, description: Topic filter. It may contain slashes. }
+        - $ref: '#/components/parameters/from'
+        - $ref: '#/components/parameters/to'
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/offset'
+      responses: *messages
+  /api/history/clients/{clientID}:
+    get:
+      summary: Message history of a client (Admin)
+      tags: [Messages]
+      parameters:
+        - $ref: '#/components/parameters/clientID'
+        - $ref: '#/components/parameters/from'
+        - $ref: '#/components/parameters/to'
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/offset'
+      responses: *messages
+
+  /api/clients:
+    get:
+      summary: Connected clients (Admin)
+      tags: [Clients]
       responses:
         '200':
-          description: List of all permissions
+          description: All connected clients
           content:
             application/json:
               schema:
                 type: array
-                items:
-                  $ref: '#/components/schemas/Permission'
-        '401':
-          description: Unauthorized
-    post:
-      operationId: createPermission
-      summary: Create permission
-      description: Create a new permission
-      tags:
-        - Permissions
-      security:
-        - bearerAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/PermissionRequest'
-      responses:
-        '201':
-          description: Permission created successfully
-        '400':
-          description: Invalid request
-        '401':
-          description: Unauthorized
-
-  /api/permissions/{username}:
+                items: { $ref: '#/components/schemas/ConnectedClient' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/clients/{clientID}:
     get:
-      operationId: getUserPermissions
-      summary: Get user permissions
-      description: Get permissions for a specific user
-      tags:
-        - Permissions
-      security:
-        - bearerAuth: []
+      summary: Last known state of a client (Admin)
+      tags: [Clients]
       parameters:
-        - name: username
-          in: path
-          required: true
-          schema:
-            type: string
-          description: The username
+        - $ref: '#/components/parameters/clientID'
       responses:
         '200':
-          description: List of user permissions
+          description: The client, also when it is offline
           content:
             application/json:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/Permission'
-        '401':
-          description: Unauthorized
-        '404':
-          description: User not found
-
-  /api/permissions/{username}/{topic}:
-    delete:
-      operationId: deletePermission
-      summary: Delete permission
-      description: Delete a specific permission
-      tags:
-        - Permissions
-      security:
-        - bearerAuth: []
-      parameters:
-        - name: username
-          in: path
-          required: true
-          schema:
-            type: string
-          description: The username
-        - name: topic
-          in: path
-          required: true
-          schema:
-            type: string
-          description: The topic pattern
-      responses:
-        '200':
-          description: Permission deleted successfully
-        '400':
-          description: Invalid request
-        '401':
-          description: Unauthorized
-        '404':
-          description: Permission not found
+              schema: { $ref: '#/components/schemas/ClientInfo' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
 
   /api/users:
     get:
-      operationId: listUsers
-      summary: List users
-      description: Get a list of all users
-      tags:
-        - Users
-      security:
-        - bearerAuth: []
+      summary: All users (Admin)
+      tags: [Users]
       responses:
         '200':
-          description: List of users
+          description: All users
           content:
             application/json:
               schema:
                 type: array
-                items:
-                  $ref: '#/components/schemas/User'
-        '401':
-          description: Unauthorized
+                items: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
     post:
-      operationId: createUser
-      summary: Create user
-      description: Create a new user
-      tags:
-        - Users
-      security:
-        - bearerAuth: []
+      summary: Create a user (Admin)
+      tags: [Users]
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/UserRequest'
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string, description: No spaces or control characters }
+                password: { type: string, minLength: 8, maxLength: 72 }
+                is_admin: { type: boolean, default: false }
       responses:
         '201':
-          description: User created successfully
+          description: The new user
           content:
             application/json:
-              schema:
-                $ref: '#/components/schemas/User'
-        '400':
-          description: Invalid request
-        '401':
-          description: Unauthorized
-        '403':
-          description: Admin privileges required
-
+              schema: { $ref: '#/components/schemas/User' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: The user exists }
   /api/users/{username}:
     get:
-      operationId: getUser
-      summary: Get user
-      description: Get details for a specific user
-      tags:
-        - Users
-      security:
-        - bearerAuth: []
+      summary: One user (Admin, or the user)
+      tags: [Users]
       parameters:
-        - name: username
-          in: path
-          required: true
-          schema:
-            type: string
-          description: The username
+        - $ref: '#/components/parameters/username'
       responses:
         '200':
-          description: User details
+          description: The user
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      summary: Delete a user (Admin)
+      tags: [Users]
+      parameters:
+        - $ref: '#/components/parameters/username'
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: This is the last admin }
+
+  /api/permissions:
+    get:
+      summary: Permissions of all users (Admin)
+      tags: [Permissions]
+      responses: &permissions
+        '200':
+          description: Permissions that were given to users directly, without those of their roles
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/User'
-        '401':
-          description: Unauthorized
-        '403':
-          description: Admin privileges required
-        '404':
-          description: User not found
-    delete:
-      operationId: deleteUser
-      summary: Delete user
-      description: Delete a specific user
-      tags:
-        - Users
-      security:
-        - bearerAuth: []
-      parameters:
-        - name: username
-          in: path
-          required: true
-          schema:
-            type: string
-          description: The username
+                type: array
+                items: { $ref: '#/components/schemas/UserPermission' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      summary: Give or change a permission (Admin)
+      tags: [Permissions]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UserPermission' }
       responses:
-        '204':
-          description: User deleted successfully
-        '400':
-          description: Cannot delete your own account
-        '401':
-          description: Unauthorized
-        '403':
-          description: Admin privileges required
-        '404':
-          description: User not found
+        '201': { description: Stored }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/permissions/{username}:
+    get:
+      summary: Permissions of one user (Admin, or the user)
+      tags: [Permissions]
+      parameters:
+        - $ref: '#/components/parameters/username'
+      responses: *permissions
+  /api/permissions/{username}/{topic}:
+    delete:
+      summary: Remove a permission (Admin)
+      tags: [Permissions]
+      parameters:
+        - $ref: '#/components/parameters/username'
+        - { name: topic, in: path, required: true, schema: { type: string }, description: 'The topic pattern. It may contain slashes. Write # as %23 and + as %2B.' }
+      responses: &deleted
+        '204': { description: Done }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
 
   /api/roles:
     get:
-      operationId: listRoles
-      summary: List roles
-      description: Get a list of all roles
-      tags:
-        - Roles
-      security:
-        - bearerAuth: []
+      summary: All roles (Admin)
+      tags: [Roles]
       responses:
         '200':
-          description: List of roles
+          description: All roles
           content:
             application/json:
               schema:
                 type: array
-                items:
-                  $ref: '#/components/schemas/Role'
-        '401':
-          description: Unauthorized
-        '403':
-          description: Admin privileges required
-        '501':
-          description: RBAC not enabled
+                items: { $ref: '#/components/schemas/Role' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
     post:
-      operationId: createRole
-      summary: Create role
-      description: Create a new role
-      tags:
-        - Roles
-      security:
-        - bearerAuth: []
+      summary: Create a role (Admin)
+      tags: [Roles]
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/RoleRequest'
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                description: { type: string }
+                permissions:
+                  type: array
+                  items: { $ref: '#/components/schemas/Permission' }
       responses:
-        '201':
-          description: Role created successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Role'
-        '400':
-          description: Invalid request
-        '401':
-          description: Unauthorized
-        '403':
-          description: Admin privileges required
-        '501':
-          description: RBAC not enabled
-
-  /api/roles/{roleName}:
+        '201': { description: The new role }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: The role exists }
+  /api/roles/{role}:
     get:
-      operationId: getRole
-      summary: Get role
-      description: Get details for a specific role
-      tags:
-        - Roles
-      security:
-        - bearerAuth: []
+      summary: One role (Admin)
+      tags: [Roles]
       parameters:
-        - name: roleName
-          in: path
-          required: true
-          schema:
-            type: string
-          description: The role name
-      responses:
+        - $ref: '#/components/parameters/role'
+      responses: &role
         '200':
-          description: Role details
+          description: The role
           content:
             application/json:
-              schema:
-                $ref: '#/components/schemas/Role'
-        '401':
-          description: Unauthorized
-        '403':
-          description: Admin privileges required
-        '404':
-          description: Role not found
-        '501':
-          description: RBAC not enabled
+              schema: { $ref: '#/components/schemas/Role' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
     put:
-      operationId: updateRole
-      summary: Update role
-      description: Update a specific role
-      tags:
-        - Roles
-      security:
-        - bearerAuth: []
+      summary: Replace the description and permissions of a role (Admin)
+      tags: [Roles]
       parameters:
-        - name: roleName
-          in: path
-          required: true
-          schema:
-            type: string
-          description: The role name
+        - $ref: '#/components/parameters/role'
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/RoleRequest'
-      responses:
-        '200':
-          description: Role updated successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Role'
-        '400':
-          description: Invalid request
-        '401':
-          description: Unauthorized
-        '403':
-          description: Admin privileges required
-        '404':
-          description: Role not found
-        '501':
-          description: RBAC not enabled
+              type: object
+              properties:
+                description: { type: string }
+                permissions:
+                  type: array
+                  items: { $ref: '#/components/schemas/Permission' }
+      responses: *role
     delete:
-      operationId: deleteRole
-      summary: Delete role
-      description: Delete a specific role
-      tags:
-        - Roles
-      security:
-        - bearerAuth: []
+      summary: Delete a role (Admin)
+      tags: [Roles]
       parameters:
-        - name: roleName
-          in: path
-          required: true
-          schema:
-            type: string
-          description: The role name
+        - $ref: '#/components/parameters/role'
       responses:
-        '204':
-          description: Role deleted successfully
-        '400':
-          description: Cannot delete default role
-        '401':
-          description: Unauthorized
-        '403':
-          description: Admin privileges required
-        '404':
-          description: Role not found
-        '501':
-          description: RBAC not enabled
-
-  /api/roles/{roleName}/users/{username}:
-    post:
-      operationId: assignRoleToUser
-      summary: Assign role to user
-      description: Assign a role to a specific user
-      tags:
-        - Roles
-      security:
-        - bearerAuth: []
-      parameters:
-        - name: roleName
-          in: path
-          required: true
-          schema:
-            type: string
-          description: The role name
-        - name: username
-          in: path
-          required: true
-          schema:
-            type: string
-          description: The username
-      responses:
-        '204':
-          description: Role assigned successfully
-        '400':
-          description: Invalid request
-        '401':
-          description: Unauthorized
-        '403':
-          description: Admin privileges required
-        '404':
-          description: Role or user not found
-        '501':
-          description: RBAC not enabled
-    delete:
-      operationId: removeRoleFromUser
-      summary: Remove role from user
-      description: Remove a role from a specific user
-      tags:
-        - Roles
-      security:
-        - bearerAuth: []
-      parameters:
-        - name: roleName
-          in: path
-          required: true
-          schema:
-            type: string
-          description: The role name
-        - name: username
-          in: path
-          required: true
-          schema:
-            type: string
-          description: The username
-      responses:
-        '204':
-          description: Role removed successfully
-        '400':
-          description: Invalid request
-        '401':
-          description: Unauthorized
-        '403':
-          description: Admin privileges required
-        '404':
-          description: Role or user not found
-        '501':
-          description: RBAC not enabled
-
+        '204': { description: Deleted }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /api/roles/users/{username}:
     get:
-      operationId: getUserRoles
-      summary: Get user roles
-      description: Get roles for a specific user
-      tags:
-        - Roles
-      security:
-        - bearerAuth: []
+      summary: Roles of a user (Admin, or the user)
+      tags: [Roles]
       parameters:
-        - name: username
-          in: path
-          required: true
-          schema:
-            type: string
-          description: The username
+        - $ref: '#/components/parameters/username'
       responses:
         '200':
-          description: List of user roles
+          description: The roles
           content:
             application/json:
               schema:
                 type: array
-                items:
-                  $ref: '#/components/schemas/Role'
-        '401':
-          description: Unauthorized
-        '403':
-          description: Admin privileges required for other users
-        '404':
-          description: User not found
-        '501':
-          description: RBAC not enabled
-
-  /api/history:
-    get:
-      operationId: getMessageHistory
-      summary: Get message history
-      description: Get message history with filtering
-      tags:
-        - History
-      security:
-        - bearerAuth: []
+                items: { $ref: '#/components/schemas/Role' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/roles/{role}/users/{username}:
+    post:
+      summary: Give a role to a user (Admin)
+      tags: [Roles]
       parameters:
-        - name: topic
-          in: query
-          schema:
-            type: string
-          description: Filter by topic
-        - name: client_id
-          in: query
-          schema:
-            type: string
-          description: Filter by client ID
-        - name: from
-          in: query
-          schema:
-            type: string
-            format: date-time
-          description: Filter by messages after this timestamp (RFC3339 format)
-        - name: to
-          in: query
-          schema:
-            type: string
-            format: date-time
-          description: Filter by messages before this timestamp (RFC3339 format)
-        - name: limit
-          in: query
-          schema:
-            type: integer
-            minimum: 1
-          description: Limit number of results
-        - name: offset
-          in: query
-          schema:
-            type: integer
-            minimum: 0
-          description: Result offset for pagination
-      responses:
-        '200':
-          description: Message history
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/Message'
-        '400':
-          description: Invalid parameters
-        '401':
-          description: Unauthorized
-        '503':
-          description: Storage not available
-
-  /api/history/topics:
-    get:
-      operationId: getMessageTopics
-      summary: Get message topics
-      description: Get distinct topics from message history
-      tags:
-        - History
-      security:
-        - bearerAuth: []
-      responses:
-        '200':
-          description: List of topics
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  type: string
-        '401':
-          description: Unauthorized
-        '501':
-          description: Not implemented
-
-  /api/history/topics/{topic}:
-    get:
-      operationId: getTopicHistory
-      summary: Get topic history
-      description: Get message history for a specific topic
-      tags:
-        - History
-      security:
-        - bearerAuth: []
+        - $ref: '#/components/parameters/role'
+        - $ref: '#/components/parameters/username'
+      responses: *deleted
+    delete:
+      summary: Take a role from a user (Admin)
+      tags: [Roles]
       parameters:
-        - name: topic
-          in: path
-          required: true
-          schema:
-            type: string
-          description: The topic
-        - name: from
-          in: query
-          schema:
-            type: string
-            format: date-time
-          description: Filter by messages after this timestamp (RFC3339 format)
-        - name: to
-          in: query
-          schema:
-            type: string
-            format: date-time
-          description: Filter by messages before this timestamp (RFC3339 format)
-        - name: limit
-          in: query
-          schema:
-            type: integer
-            minimum: 1
-          description: Limit number of results
-        - name: offset
-          in: query
-          schema:
-            type: integer
-            minimum: 0
-          description: Result offset for pagination
-      responses:
-        '200':
-          description: Topic message history
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/Message'
-        '400':
-          description: Invalid parameters
-        '401':
-          description: Unauthorized
-        '503':
-          description: Storage not available
+        - $ref: '#/components/parameters/role'
+        - $ref: '#/components/parameters/username'
+      responses: *deleted
 
-  /api/history/clients/{clientID}:
+  /api/audit:
     get:
-      operationId: getClientHistory
-      summary: Get client history
-      description: Get message history for a specific client
-      tags:
-        - History
-      security:
-        - bearerAuth: []
+      summary: Audit log (Admin)
+      tags: [Audit]
       parameters:
-        - name: clientID
-          in: path
-          required: true
-          schema:
-            type: string
-          description: The client ID
-        - name: from
-          in: query
-          schema:
-            type: string
-            format: date-time
-          description: Filter by messages after this timestamp (RFC3339 format)
-        - name: to
-          in: query
-          schema:
-            type: string
-            format: date-time
-          description: Filter by messages before this timestamp (RFC3339 format)
-        - name: limit
-          in: query
-          schema:
-            type: integer
-            minimum: 1
-          description: Limit number of results
-        - name: offset
-          in: query
-          schema:
-            type: integer
-            minimum: 0
-          description: Result offset for pagination
-      responses:
+        - { name: action_type, in: query, schema: { type: string } }
+        - { name: username, in: query, schema: { type: string } }
+        - { name: entity_type, in: query, schema: { type: string } }
+        - { name: entity_id, in: query, schema: { type: string } }
+        - $ref: '#/components/parameters/from'
+        - $ref: '#/components/parameters/to'
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/offset'
+      responses: &audit
         '200':
-          description: Client message history
+          description: One page, newest first
           content:
             application/json:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/Message'
-        '400':
-          description: Invalid parameters
-        '401':
-          description: Unauthorized
-        '503':
-          description: Storage not available
+              schema: { $ref: '#/components/schemas/AuditPage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/audit/users/{username}:
+    get:
+      summary: Audit log of a user (Admin)
+      tags: [Audit]
+      parameters:
+        - $ref: '#/components/parameters/username'
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/offset'
+      responses: *audit
+  /api/audit/actions/{actionType}:
+    get:
+      summary: Audit log of an action (Admin)
+      tags: [Audit]
+      parameters:
+        - { name: actionType, in: path, required: true, schema: { type: string }, example: create_user }
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/offset'
+      responses: *audit
+  /api/audit/entities/{entityType}/{entityID}:
+    get:
+      summary: Audit log of one object (Admin)
+      tags: [Audit]
+      parameters:
+        - { name: entityType, in: path, required: true, schema: { type: string }, example: role }
+        - { name: entityID, in: path, required: true, schema: { type: string } }
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/offset'
+      responses: *audit
 
 components:
   securitySchemes:
-    bearerAuth:
-      type: http
-      scheme: bearer
-      bearerFormat: JWT
-
+    bearerAuth: { type: http, scheme: bearer, bearerFormat: JWT }
+  parameters:
+    username: { name: username, in: path, required: true, schema: { type: string } }
+    clientID: { name: clientID, in: path, required: true, schema: { type: string } }
+    role: { name: role, in: path, required: true, schema: { type: string } }
+    from: { name: from, in: query, schema: { type: string, format: date-time } }
+    to: { name: to, in: query, schema: { type: string, format: date-time } }
+    limit: { name: limit, in: query, schema: { type: integer, minimum: 0 }, description: Page size. 0 means the default. }
+    offset: { name: offset, in: query, schema: { type: integer, minimum: 0 } }
+  responses:
+    BadRequest: { description: Invalid input }
+    Unauthorized: { description: Missing or invalid token }
+    Forbidden: { description: The user may not do this }
+    NotFound: { description: Not found }
   schemas:
-    Client:
-      type: object
-      properties:
-        id:
-          type: string
-          description: Client identifier
-        username:
-          type: string
-          description: Client username
-        connected_at:
-          type: string
-          format: date-time
-          description: Connection timestamp
-        ip_address:
-          type: string
-          description: Client IP address
-        protocol:
-          type: string
-          description: MQTT protocol version
-        keep_alive:
-          type: integer
-          description: Keep alive interval in seconds
-        clean_session:
-          type: boolean
-          description: Whether the session is clean
-        subscriptions:
-          type: array
-          items:
-            type: object
-            properties:
-              topic:
-                type: string
-              qos:
-                type: integer
-                enum: [0, 1, 2]
-
-    Message:
-      type: object
-      properties:
-        id:
-          type: string
-          description: Message identifier
-        topic:
-          type: string
-          description: The topic
-        payload:
-          type: string
-          description: Message payload
-        qos:
-          type: integer
-          enum: [0, 1, 2]
-          description: Quality of Service
-        retained:
-          type: boolean
-          description: Whether the message is retained
-        client_id:
-          type: string
-          description: ID of the client that published the message
-        timestamp:
-          type: string
-          format: date-time
-          description: When the message was published
-
     Permission:
       type: object
+      required: [topic_pattern, access_level]
       properties:
-        username:
-          type: string
-          description: User this permission applies to
-        topic_pattern:
-          type: string
-          description: Topic pattern for the permission
-        access_level:
-          type: string
-          enum: [read_only, read_write, admin]
-          description: Permission level
-
-    PermissionRequest:
+        topic_pattern: { type: string, example: 'devices/{client_id}/#' }
+        access_level: { type: string, enum: [read, write, readwrite] }
+    UserPermission:
       type: object
-      required:
-        - username
-        - topic_pattern
-        - access_level
+      required: [username, topic_pattern, access_level]
       properties:
-        username:
-          type: string
-          description: User to add permission for
-        topic_pattern:
-          type: string
-          description: Topic pattern for the permission
-        access_level:
-          oneOf:
-            - type: string
-              enum: [read_only, read_write, admin]
-            - type: integer
-              enum: [1, 2, 3]
-          description: Permission level (either string or integer)
-
+        username: { type: string }
+        topic_pattern: { type: string, example: 'devices/{client_id}/#' }
+        access_level: { type: string, enum: [read, write, readwrite] }
     User:
       type: object
       properties:
-        username:
-          type: string
-          description: Username
-        is_admin:
-          type: boolean
-          description: Whether the user has admin privileges
+        username: { type: string }
+        is_admin: { type: boolean }
         permissions:
           type: array
-          items:
-            type: string
-          description: Formatted permissions list
+          items: { $ref: '#/components/schemas/Permission' }
         roles:
           type: array
-          items:
-            type: string
-          description: Roles assigned to the user
-        created_at:
-          type: string
-          format: date-time
-          description: User creation timestamp
-        last_login:
-          type: string
-          format: date-time
-          description: Last login timestamp
-
-    UserRequest:
-      type: object
-      required:
-        - username
-        - password
-      properties:
-        username:
-          type: string
-          description: Username
-        password:
-          type: string
-          description: Password
-        is_admin:
-          type: boolean
-          description: Whether the user has admin privileges
-
+          items: { type: string }
+        created_at: { type: string, format: date-time }
+        last_login: { type: string, format: date-time }
     Role:
       type: object
       properties:
-        name:
-          type: string
-          description: Role name
-        description:
-          type: string
-          description: Role description
+        name: { type: string }
+        description: { type: string }
         permissions:
           type: array
-          items:
-            type: string
-          description: Formatted permissions list
-        created_at:
-          type: string
-          format: date-time
-          description: Role creation timestamp
-        updated_at:
-          type: string
-          format: date-time
-          description: Role update timestamp
-
-    RoleRequest:
+          items: { $ref: '#/components/schemas/Permission' }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    ConnectedClient:
       type: object
-      required:
-        - name
       properties:
-        name:
-          type: string
-          description: Role name
-        description:
-          type: string
-          description: Role description
-        permissions:
+        id: { type: string }
+        username: { type: string }
+        connected_at: { type: string, format: date-time }
+        last_seen: { type: string, format: date-time }
+        subscriptions: { type: integer }
+        protocol_version: { type: integer }
+        is_connected: { type: boolean }
+    ClientInfo:
+      type: object
+      properties:
+        client_id: { type: string }
+        username: { type: string }
+        connected: { type: boolean }
+        connect_time: { type: string, format: date-time }
+        last_seen: { type: string, format: date-time }
+    MessagePage:
+      type: object
+      properties:
+        messages:
           type: array
           items:
             type: object
-            required:
-              - topic_pattern
-              - access_level
             properties:
-              topic_pattern:
-                type: string
-                description: Topic pattern for the permission
-              access_level:
-                oneOf:
-                  - type: string
-                    enum: [read_only, read_write, admin]
-                  - type: integer
-                    enum: [1, 2, 3]
-                description: Permission level (either string or integer) 
+              id: { type: integer }
+              topic: { type: string }
+              payload: { type: string, format: byte, description: Base64 }
+              qos: { type: integer }
+              retained: { type: boolean }
+              client_id: { type: string }
+              timestamp: { type: string, format: date-time }
+              expires_at: { type: string, format: date-time }
+        total_count: { type: integer }
+        has_more: { type: boolean }
+        next_offset: { type: integer }
+    AuditPage:
+      type: object
+      properties:
+        logs:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: integer }
+              action_type: { type: string }
+              username: { type: string }
+              client_id: { type: string }
+              entity_type: { type: string }
+              entity_id: { type: string }
+              details: { type: object }
+              ip_address: { type: string }
+              timestamp: { type: string, format: date-time }
+        total_count: { type: integer }
+        has_more: { type: boolean }
+        next_offset: { type: integer }

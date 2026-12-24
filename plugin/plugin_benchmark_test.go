@@ -11,7 +11,7 @@ func BenchmarkRegisterPlugin(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		p := NewPlugin("test"+string(rune(i)), "test plugin", "1.0", "tester")
-		registry.Register(p)
+		_ = registry.Register(p)
 	}
 }
 
@@ -22,13 +22,13 @@ func BenchmarkUnregisterPlugin(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		name := "test" + string(rune(i))
 		p := NewPlugin(name, "test plugin", "1.0", "tester")
-		registry.Register(p)
+		_ = registry.Register(p)
 	}
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		name := "test" + string(rune(i))
-		registry.Unregister(name)
+		_ = registry.Unregister(name)
 	}
 }
 
@@ -40,7 +40,7 @@ func BenchmarkTriggerEvent(b *testing.B) {
 	p.OnEvent(EventClientConnect, func(ctx *Context) error {
 		return nil
 	})
-	registry.Register(p)
+	_ = registry.Register(p)
 
 	ctx := &Context{
 		Event:     EventClientConnect,
@@ -63,7 +63,7 @@ func BenchmarkTriggerEventMultiplePlugins(b *testing.B) {
 		p.OnEvent(EventClientConnect, func(ctx *Context) error {
 			return nil
 		})
-		registry.Register(p)
+		_ = registry.Register(p)
 	}
 
 	ctx := &Context{
@@ -88,7 +88,7 @@ func BenchmarkTriggerEventMultipleHandlers(b *testing.B) {
 			return nil
 		})
 	}
-	registry.Register(p)
+	_ = registry.Register(p)
 
 	ctx := &Context{
 		Event:     EventClientConnect,

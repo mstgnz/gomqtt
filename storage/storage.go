@@ -2,21 +2,32 @@ package storage
 
 import (
 	"encoding/json"
+	"errors"
 	"time"
 )
 
-// Message represents a stored MQTT message
+// Limits of one page.
+const (
+	DefaultPageSize = 50
+	MaxPageSize     = 100
+)
+
+// ErrNotFound means that the requested row does not exist.
+var ErrNotFound = errors.New("not found")
+
+// Message is a published message. ExpiresAt is zero for a message that is kept forever.
 type Message struct {
-	ID        int64
-	Topic     string
-	Payload   []byte
-	QoS       byte
-	Retained  bool
-	ClientID  string
-	Timestamp time.Time
+	ID        int64     `json:"id"`
+	Topic     string    `json:"topic"`
+	Payload   []byte    `json:"payload"`
+	QoS       byte      `json:"qos"`
+	Retained  bool      `json:"retained"`
+	ClientID  string    `json:"client_id"`
+	Timestamp time.Time `json:"timestamp"`
+	ExpiresAt time.Time `json:"expires_at,omitzero"`
 }
 
-// MessageQuery represents query parameters for filtering messages
+// MessageQuery filters the message history. Topic is an MQTT filter. Zero values do not filter.
 type MessageQuery struct {
 	Topic         string
 	ClientID      string
@@ -26,23 +37,7 @@ type MessageQuery struct {
 	Offset        int
 }
 
-// ClientInfo stores information about MQTT clients
-type ClientInfo struct {
-	ClientID    string
-	Username    string
-	LastSeen    time.Time
-	Connected   bool
-	ConnectTime time.Time
-}
-
-// Permission represents a permission for API responses
-type Permission struct {
-	Username     string `json:"username"`
-	TopicPattern string `json:"topic_pattern"`
-	AccessLevel  string `json:"access_level"`
-}
-
-// MessagesPage represents a paginated result of messages
+// MessagesPage is one page of the history, newest message first.
 type MessagesPage struct {
 	Messages   []Message `json:"messages"`
 	TotalCount int       `json:"total_count"`
@@ -50,20 +45,29 @@ type MessagesPage struct {
 	NextOffset int       `json:"next_offset,omitempty"`
 }
 
-// AuditLog represents an entry in the audit log
-type AuditLog struct {
-	ID         int64
-	ActionType string
-	Username   string
-	ClientID   string
-	EntityType string
-	EntityID   string
-	Details    json.RawMessage
-	IPAddress  string
-	Timestamp  time.Time
+// ClientInfo is the last known state of a client.
+type ClientInfo struct {
+	ClientID    string    `json:"client_id"`
+	Username    string    `json:"username"`
+	Connected   bool      `json:"connected"`
+	ConnectTime time.Time `json:"connect_time"`
+	LastSeen    time.Time `json:"last_seen"`
 }
 
-// AuditLogQuery represents query parameters for filtering audit logs
+// AuditLog is one entry of the audit log.
+type AuditLog struct {
+	ID         int64           `json:"id"`
+	ActionType string          `json:"action_type"`
+	Username   string          `json:"username"`
+	ClientID   string          `json:"client_id"`
+	EntityType string          `json:"entity_type"`
+	EntityID   string          `json:"entity_id"`
+	Details    json.RawMessage `json:"details"`
+	IPAddress  string          `json:"ip_address"`
+	Timestamp  time.Time       `json:"timestamp"`
+}
+
+// AuditLogQuery filters the audit log. Zero values do not filter.
 type AuditLogQuery struct {
 	ActionType    string
 	Username      string
@@ -75,58 +79,10 @@ type AuditLogQuery struct {
 	Offset        int
 }
 
-// AuditLogPage represents a paginated result of audit logs
+// AuditLogPage is one page of the audit log, newest entry first.
 type AuditLogPage struct {
 	Logs       []AuditLog `json:"logs"`
 	TotalCount int        `json:"total_count"`
 	HasMore    bool       `json:"has_more"`
 	NextOffset int        `json:"next_offset,omitempty"`
-}
-
-// Storage defines the interface for storage implementations
-type Storage interface {
-	// Close closes the storage connection
-	Close()
-
-	// StoreMessage stores an MQTT message with optional expiration
-	StoreMessage(msg *Message, retention time.Duration) error
-
-	// BatchStoreMessages stores multiple MQTT messages in a single transaction
-	BatchStoreMessages(messages []*Message, retention time.Duration) error
-
-	// GetMessages retrieves messages based on query parameters
-	GetMessages(query MessageQuery) (*MessagesPage, error)
-
-	// GetRetainedMessages retrieves retained messages for a specific topic pattern
-	GetRetainedMessages(topicPattern string) ([]Message, error)
-
-	// DeleteRetainedMessage deletes a retained message for a specific topic
-	DeleteRetainedMessage(topic string) error
-
-	// CleanupExpiredMessages removes expired messages from storage
-	CleanupExpiredMessages() (int, error)
-
-	// StartMessageCleanup starts a background task to clean up expired messages
-	StartMessageCleanup(interval time.Duration)
-
-	// GetClientInfo retrieves client information for a specific client ID
-	GetClientInfo(clientID string) (*ClientInfo, error)
-
-	// UpdateClientConnection updates client connection status
-	UpdateClientConnection(clientID, username string, connected bool) error
-
-	// GetAllPermissions retrieves all permission entries
-	GetAllPermissions() ([]Permission, error)
-
-	// StorePermission stores a permission entry
-	StorePermission(username, topicPattern string, accessLevel int) error
-
-	// DeletePermission deletes a permission entry
-	DeletePermission(username, topicPattern string) error
-
-	// LogAction logs an action to the audit log
-	LogAction(log *AuditLog) error
-
-	// GetAuditLogs retrieves audit logs based on query parameters
-	GetAuditLogs(query AuditLogQuery) (*AuditLogPage, error)
 }

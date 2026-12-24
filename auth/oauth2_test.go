@@ -1,170 +1,152 @@
 package auth
 
 import (
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
 	"testing"
 )
 
-func TestOAuth2Provider_ValidateOAuth2Token(t *testing.T) {
-	// Create a mock OAuth2 provider
-	provider := &OAuth2Provider{
-		ClientID:      "test-client-id",
-		ClientSecret:  "test-client-secret",
-		AuthURL:       "https://example.com/auth",
-		TokenURL:      "https://example.com/token",
-		RedirectURL:   "https://example.com/callback",
-		UserInfoURL:   "https://example.com/userinfo",
-		Scopes:        []string{"email", "profile"},
-		TokenField:    "password",
-		UsernameField: "email",
-	}
-
-	// Set up a test server for handling the user info endpoint
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Check that the token is in the Authorization header
-		token := r.Header.Get("Authorization")
-		if token != "Bearer test-token" {
+// identityProvider accepts tokens of the form "token-<user>".
+func identityProvider(t *testing.T, tokenField string) *OAuth2Provider {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /userinfo", func(w http.ResponseWriter, r *http.Request) {
+		name, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer token-")
+		switch {
+		case !ok:
 			w.WriteHeader(http.StatusUnauthorized)
+		case name == "outage":
+			w.WriteHeader(http.StatusBadGateway)
+		case name == "redirect":
+			http.Redirect(w, r, "/elsewhere", http.StatusFound)
+		case name == "nofield":
+			_, _ = w.Write([]byte(`{"sub":"1"}`))
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]string{"login": name})
+		}
+	})
+	mux.HandleFunc("/elsewhere", func(http.ResponseWriter, *http.Request) { t.Error("the token followed a redirect") })
+	mux.HandleFunc("POST /token", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery != "" {
+			t.Errorf("secrets in the URL: %q", r.URL.RawQuery)
+		}
+		if r.PostFormValue("code") != "good&code" || r.PostFormValue("client_secret") != "client-secret" {
+			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-
-		// Return a valid user info response
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"email": "test@example.com", "name": "Test User"}`))
-	}))
-	defer ts.Close()
-
-	// Update the provider to use the test server URL
-	provider.UserInfoURL = ts.URL
-
-	// Test with a valid token
-	username, err := provider.ValidateOAuth2Token("test-token")
+		_, _ = w.Write([]byte(`{"access_token":"token-ann"}`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	p, err := NewOAuth2Provider(OAuth2Config{
+		ClientID: "id", ClientSecret: "client-secret", Scopes: []string{"openid", "email"},
+		AuthURL: srv.URL + "/auth", TokenURL: srv.URL + "/token", RedirectURL: "https://app.test/cb?x=1",
+		UserInfoURL: srv.URL + "/userinfo", TokenField: tokenField, UsernameField: "login",
+	})
 	if err != nil {
-		t.Errorf("Expected no error, got %v", err)
+		t.Fatal(err)
 	}
-	if username != "test@example.com" {
-		t.Errorf("Expected username to be test@example.com, got %s", username)
-	}
+	return p
+}
 
-	// Test with an invalid token
-	username, err = provider.ValidateOAuth2Token("invalid-token")
-	if err == nil {
-		t.Error("Expected error, got nil")
+func TestOAuth2Login(t *testing.T) {
+	ctx := t.Context()
+	a := newAuth(t, newFakeStore())
+	a.SetOAuth2Provider(identityProvider(t, ""))
+	addUser(t, a, "root", true)
+
+	user, err := a.Authenticate(ctx, "ann", "token-ann")
+	if err != nil || user.Username != "ann" || user.IsAdmin {
+		t.Fatalf("first login: %+v, %v", user, err)
 	}
-	if username != "" {
-		t.Errorf("Expected empty username, got %s", username)
+	if _, err := a.Authenticate(ctx, "ann", "token-ann"); err != nil {
+		t.Fatalf("second login: %v", err)
+	}
+	if _, err := a.Authenticate(ctx, "root", testPassword); err != nil {
+		t.Fatalf("local login: %v", err)
+	}
+	for name, login := range map[string][2]string{
+		"token of another user":       {"ann", "token-mallory"},
+		"other user's token as admin": {"root", "token-mallory"},
+		"provider name of an admin":   {"root", "token-root"},
+		"no username":                 {"", "token-ann"},
+		"empty password":              {"ann", ""},
+		"unknown token":               {"ann", "nonsense"},
+		"header injection":            {"ann", "token-ann\r\nX: y"},
+		"redirect":                    {"ann", "token-redirect"},
+	} {
+		if _, err := a.Authenticate(ctx, login[0], login[1]); !errors.Is(err, ErrInvalidCredentials) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for _, token := range []string{"token-outage", "token-nofield", "token-a b"} {
+		if _, err := a.Authenticate(ctx, "ann", token); err == nil || errors.Is(err, ErrInvalidCredentials) {
+			t.Errorf("%s: %v, want a provider error", token, err)
+		}
+	}
+	if _, err := a.User("mallory"); err == nil {
+		t.Error("a refused login created a user")
 	}
 }
 
-func TestOAuth2Provider_GetAuthorizationURL(t *testing.T) {
-	provider := &OAuth2Provider{
-		ClientID:    "test-client-id",
-		AuthURL:     "https://example.com/auth",
-		RedirectURL: "https://example.com/callback",
-		Scopes:      []string{"email", "profile"},
+func TestOAuth2TokenInUsernameField(t *testing.T) {
+	a := newAuth(t, nil)
+	a.SetOAuth2Provider(identityProvider(t, TokenFieldUsername))
+	addUser(t, a, "root", true)
+	if user, err := a.Authenticate(t.Context(), "token-ann", ""); err != nil || user.Username != "ann" {
+		t.Fatalf("login: %+v, %v", user, err)
 	}
-
-	url := provider.GetAuthorizationURL("test-state")
-	expected := "https://example.com/auth?response_type=code&client_id=test-client-id&redirect_uri=https://example.com/callback&scope=email profile&state=test-state"
-	if url != expected {
-		t.Errorf("Expected %s, got %s", expected, url)
+	if _, err := a.Authenticate(t.Context(), "token-root", ""); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("provider user took over the local admin: %v", err)
+	}
+	if user, err := a.Authenticate(t.Context(), "root", testPassword); err != nil || user.Username != "root" {
+		t.Errorf("local login: %+v, %v", user, err)
+	}
+	if _, err := a.Authenticate(t.Context(), "root", "wrong"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Errorf("local login with a wrong password: %v", err)
 	}
 }
 
-func TestAuth_AuthenticateOAuth2Token(t *testing.T) {
-	// Create a test Auth instance
-	authService := New("test-secret")
+func TestParallelFirstOAuth2Logins(t *testing.T) {
+	a := newAuth(t, newFakeStore())
+	a.SetOAuth2Provider(identityProvider(t, ""))
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			if _, err := a.Authenticate(t.Context(), "ann", "token-ann"); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+}
 
-	// Register a test user
-	err := authService.RegisterUser("existing-user", "password", false)
+func TestOAuth2CodeFlow(t *testing.T) {
+	p := identityProvider(t, "")
+	u, err := url.Parse(p.AuthorizationURL("a&b=c"))
 	if err != nil {
-		t.Fatalf("Failed to register user: %v", err)
+		t.Fatal(err)
 	}
-
-	// Set up a mock OAuth2 provider
-	provider := &OAuth2Provider{
-		ClientID:      "test-client-id",
-		ClientSecret:  "test-client-secret",
-		AuthURL:       "https://example.com/auth",
-		TokenURL:      "https://example.com/token",
-		RedirectURL:   "https://example.com/callback",
-		UserInfoURL:   "https://example.com/userinfo",
-		Scopes:        []string{"email", "profile"},
-		TokenField:    "password",
-		UsernameField: "email",
+	if q := u.Query(); q.Get("state") != "a&b=c" || q.Get("redirect_uri") != p.RedirectURL || q.Get("scope") != "openid email" {
+		t.Errorf("query = %v", q)
 	}
+	if token, err := p.ExchangeCode(t.Context(), "good&code"); err != nil || token != "token-ann" {
+		t.Errorf("token = %q, %v", token, err)
+	}
+	if _, err := p.ExchangeCode(t.Context(), "bad"); err == nil {
+		t.Error("bad code accepted")
+	}
+}
 
-	// Create a mock server for OAuth2 validation
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Check that the token is in the Authorization header
-		token := r.Header.Get("Authorization")
-		if token != "Bearer test-token" {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
+func TestOAuth2ConfigIsChecked(t *testing.T) {
+	for _, c := range []OAuth2Config{{}, {UserInfoURL: "/x"}, {UserInfoURL: "https://idp.test", TokenField: "topic"}} {
+		if _, err := NewOAuth2Provider(c); err == nil {
+			t.Errorf("accepted %+v", c)
 		}
-
-		// Return user info for an existing user
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"email": "existing-user", "name": "Existing User"}`))
-	}))
-	defer ts.Close()
-
-	// Update the provider to use the test server URL
-	provider.UserInfoURL = ts.URL
-
-	// Test with a valid token for an existing user
-	username, err := authService.AuthenticateOAuth2Token("test-token", "client1", provider)
-	if err != nil {
-		t.Errorf("Expected no error, got %v", err)
-	}
-	if username != "existing-user" {
-		t.Errorf("Expected username to be existing-user, got %s", username)
-	}
-
-	// Check if the client was registered
-	client, err := authService.GetClient("client1")
-	if err != nil {
-		t.Errorf("Expected client to be registered, got error: %v", err)
-	}
-	if client.Username != "existing-user" {
-		t.Errorf("Expected client username to be existing-user, got %s", client.Username)
-	}
-
-	// Set up a server for a new user
-	tsNewUser := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		token := r.Header.Get("Authorization")
-		if token != "Bearer new-user-token" {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-
-		// Return user info for a new user
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"email": "new-user@example.com", "name": "New User"}`))
-	}))
-	defer tsNewUser.Close()
-
-	// Update the provider to use the new test server URL
-	provider.UserInfoURL = tsNewUser.URL
-
-	// Test with a valid token for a new user
-	username, err = authService.AuthenticateOAuth2Token("new-user-token", "client2", provider)
-	if err != nil {
-		t.Errorf("Expected no error, got %v", err)
-	}
-	if username != "new-user@example.com" {
-		t.Errorf("Expected username to be new-user@example.com, got %s", username)
-	}
-
-	// Check if the new user was created in the auth service
-	user, err := authService.GetUser("new-user@example.com")
-	if err != nil {
-		t.Errorf("Expected new user to be created, got error: %v", err)
-	}
-	if user == nil {
-		t.Error("Expected user to be non-nil")
-	} else if user.Username != "new-user@example.com" {
-		t.Errorf("Expected username to be new-user@example.com, got %s", user.Username)
 	}
 }

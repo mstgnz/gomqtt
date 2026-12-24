@@ -1,5 +1,10 @@
 # GoMQTT Plugin Development Guide
 
+> The broker connects only the webhook plugin, with the settings in the
+> [configuration guide](../configuration.md#pluginswebhook). It loads no other plugin and no `.so`
+> file. The settings `enabled`, `directory`, `autoload` and `plugin_*` on this page do not exist in
+> the broker, and it does not start with a configuration file that has them.
+
 This guide provides a comprehensive overview of creating plugins for the GoMQTT broker. Plugins allow you to extend the broker's functionality without modifying the core codebase.
 
 ## Table of Contents
@@ -214,16 +219,17 @@ func (p *MyPlugin) handleMessagePublish(ctx *plugin.Context) error {
 
 GoMQTT defines several standard events that plugins can handle:
 
-| Event                     | Description                    | Context Properties                             |
-| ------------------------- | ------------------------------ | ---------------------------------------------- |
-| `EventClientConnect`      | Client connects to broker      | ClientID, Username, Properties (ip, etc.)      |
-| `EventClientDisconnect`   | Client disconnects from broker | ClientID, Username, Properties (reason)        |
-| `EventMessagePublish`     | Message is published           | ClientID, Topic, Payload, QoS, Retained        |
-| `EventMessageReceive`     | Message is delivered to client | ClientID, Topic, Payload, QoS, Retained        |
-| `EventSubscribe`          | Client subscribes to topic     | ClientID, Topic, Properties (qos)              |
-| `EventUnsubscribe`        | Client unsubscribes from topic | ClientID, Topic                                |
-| `EventClientAuthenticate` | Client authentication          | ClientID, Username, Properties (password)      |
-| `EventACLCheck`           | Access control check           | ClientID, Username, Topic, Properties (action) |
+| Event                   | Description                                  | Fields besides ClientID and Username |
+| ----------------------- | -------------------------------------------- | ------------------------------------ |
+| `EventClientConnect`    | Client logged in, an error refuses it        |                                      |
+| `EventClientDisconnect` | Client is gone                               |                                      |
+| `EventMessagePublish`   | Message is published, an error drops it      | Topic, Payload, QoS, Retained        |
+| `EventMessageReceive`   | Not triggered yet                            |                                      |
+| `EventSubscribe`        | Client subscribes, an error refuses it       | Topic, QoS                           |
+| `EventUnsubscribe`      | Client unsubscribes                          | Topic                                |
+
+Events of an MQTT client have the properties `ip` and `connection_id`. A message from the REST API
+has no such properties and no username.
 
 ## Event Context
 

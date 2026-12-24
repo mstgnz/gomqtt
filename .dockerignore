@@ -1,0 +1,15 @@
+# Everything stays out of the build context, except what the build needs.
+*
+!go.mod
+!go.sum
+!**/*.go
+!config/default.json
+!config/roles.json
+!admin/template
+!api/scalar.html
+!api/scalar.yaml
+!storage/migrations
+
+**/*_test.go
+**/.env*
+**/.DS_Store

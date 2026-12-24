@@ -13,6 +13,13 @@
       "publish_limit": 100,
       "subscribe_limit": 20,
       "burst_multiplier": 2
+    },
+    "websocket": {
+      "enabled": true,
+      "host": "0.0.0.0",
+      "port": 9001,
+      "path": "/mqtt",
+      "allowed_origins": []
     }
   },
   "api": {
@@ -20,25 +27,19 @@
     "host": "0.0.0.0",
     "port": 8080
   },
+  "admin": {
+    "enabled": true,
+    "host": "127.0.0.1",
+    "port": 8081
+  },
   "auth": {
-    "jwt_secret": "change-me-in-production",
     "jwt_expires": 24
   },
   "database": {
-    "host": "postgres",
-    "port": 5432,
-    "user": "postgres",
-    "password": "postgres",
+    "host": "localhost",
+    "user": "gomqtt",
     "db_name": "gomqtt",
-    "ssl_mode": "disable"
-  },
-  "redis": {
-    "enabled": false,
-    "host": "redis",
-    "port": 6379,
-    "password": "",
-    "db": 0,
-    "key_prefix": "gomqtt:"
+    "ssl_mode": "prefer"
   },
   "storage": {
     "enabled": true,
@@ -48,22 +49,9 @@
     "batch_size": 100
   },
   "plugins": {
-    "enabled": true,
-    "directory": "./plugins",
-    "autoload": []
-  },
-  "logging": {
-    "level": "info",
-    "format": "text",
-    "file": ""
-  },
-  "cluster": {
-    "enabled": false,
-    "node_id": "",
-    "node_host": "127.0.0.1",
-    "node_port": 7946,
-    "gossip_port": 7947,
-    "seed_nodes": [],
-    "sync_interval": 30
+    "webhook": {
+      "enabled": false,
+      "endpoints": []
+    }
   }
-} 
+}

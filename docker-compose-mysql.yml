@@ -1,48 +1,40 @@
+# Put GOMQTT_AUTH_JWT_SECRET and GOMQTT_DATABASE_PASSWORD into a .env file next to this one,
+# each with a value from: openssl rand -hex 32
 services:
   gomqtt:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    build: .
     ports:
       - "1883:1883" # MQTT
-      - "8080:8080" # REST API
-      - "8081:8081" # Admin Panel
+      - "9001:9001" # MQTT over WebSocket
+      - "127.0.0.1:8080:8080" # REST API, put a TLS proxy in front before you open it
+      - "127.0.0.1:8081:8081" # Admin panel
     environment:
-      - DB_HOST=mysql
-      - DB_PORT=3306
-      - DB_USER=gomqtt
-      - DB_PASSWORD=gomqtt
-      - DB_NAME=gomqtt
-      - STORAGE_TYPE=mysql
-      - JWT_SECRET=change-me-in-production
-    volumes:
-      - ./config:/app/config
-      - ./plugins:/app/plugins
+      GOMQTT_AUTH_JWT_SECRET: ${GOMQTT_AUTH_JWT_SECRET:?set it in .env}
+      GOMQTT_ADMIN_HOST: 0.0.0.0 # inside the container, the port above stays local
+      GOMQTT_STORAGE_TYPE: mysql
+      GOMQTT_DATABASE_HOST: mysql
+      GOMQTT_DATABASE_PASSWORD: ${GOMQTT_DATABASE_PASSWORD:?set it in .env}
     depends_on:
-      - mysql
+      mysql:
+        condition: service_healthy
     restart: unless-stopped
-    networks:
-      - gomqtt-network
 
   mysql:
     image: mysql:8.0
-    ports:
-      - "3306:3306"
     environment:
-      - MYSQL_ROOT_PASSWORD=root
-      - MYSQL_DATABASE=gomqtt
-      - MYSQL_USER=gomqtt
-      - MYSQL_PASSWORD=gomqtt
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+      MYSQL_DATABASE: gomqtt
+      MYSQL_USER: gomqtt
+      MYSQL_PASSWORD: ${GOMQTT_DATABASE_PASSWORD:?set it in .env}
     volumes:
       - mysql-data:/var/lib/mysql
+    healthcheck:
+      # Over TCP: the server that initialises the database does not listen there yet.
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u gomqtt -p\"$$MYSQL_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
     restart: unless-stopped
-    networks:
-      - gomqtt-network
-    command: --default-authentication-plugin=mysql_native_password
-
-networks:
-  gomqtt-network:
-    driver: bridge
 
 volumes:
   mysql-data:

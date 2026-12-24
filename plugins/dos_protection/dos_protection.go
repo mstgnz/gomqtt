@@ -1,721 +1,351 @@
+// Package dos_protection limits connections, publishes and subscribes per address and client.
 package dos_protection
 
 import (
+	"errors"
 	"fmt"
-	"log"
-	"net"
+	"log/slog"
+	"net/netip"
 	"sync"
 	"time"
 
 	"github.com/mstgnz/gomqtt/plugin"
 )
 
-// DoSConfig represents the DoS protection plugin configuration
+const (
+	defaultWindowSeconds  = 60
+	defaultBan            = 5 * time.Minute
+	defaultFloodInterval  = 10 * time.Second
+	defaultMaxBan         = 24 * time.Hour
+	violationsBeforeBan   = 3
+	maxProgressiveDoubles = 16
+)
+
+// DoSConfig configures the plugin. A limit of 0 switches that check off.
 type DoSConfig struct {
-	// Basic rate limits (per window)
-	ConnectionRate  int      `json:"connection_rate"`  // Max connection attempts per IP
-	ConnectionBurst int      `json:"connection_burst"` // Max burst of connections
-	PublishRate     int      `json:"publish_rate"`     // Max publish events per client
-	SubscribeRate   int      `json:"subscribe_rate"`   // Max subscribe events per client
-	ByteRate        int      `json:"byte_rate"`        // Max bytes per client
-	WindowSize      int      `json:"window_size"`      // Time window in seconds
-	IPWhitelist     []string `json:"ip_whitelist"`     // IPs exempt from rate limiting
+	ConnectionRate int      `json:"connection_rate"` // connection attempts per IP and window
+	PublishRate    int      `json:"publish_rate"`    // publishes per client and window
+	SubscribeRate  int      `json:"subscribe_rate"`  // subscribes per client and window
+	ByteRate       int      `json:"byte_rate"`       // payload bytes per client and window
+	WindowSize     int      `json:"window_size"`     // window length in seconds
+	IPWhitelist    []string `json:"ip_whitelist"`    // addresses or CIDR ranges without limits
 
-	// Advanced DoS protection settings
-	MaxConnectionsPerIP     int           `json:"max_connections_per_ip"`    // Max concurrent connections per IP
-	TemporaryBanDuration    time.Duration `json:"temporary_ban_duration"`    // How long to ban IPs/clients
-	FailedAuthThreshold     int           `json:"failed_auth_threshold"`     // Failed auth attempts before ban
-	ConnectionFloodInterval time.Duration `json:"connection_flood_interval"` // Time window for connection flood detection
-	ConnectionFloodCount    int           `json:"connection_flood_count"`    // Number of connections considered a flood
-	GlobalConnectionRate    int           `json:"global_connection_rate"`    // Global rate limit for all connections
-	ProgressiveBanEnabled   bool          `json:"progressive_ban_enabled"`   // Enable progressive banning
-	MaxBanDuration          time.Duration `json:"max_ban_duration"`          // Maximum ban duration
-	EnableLogging           bool          `json:"enable_logging"`            // Enable DoS protection logging
+	MaxConnectionsPerIP     int           `json:"max_connections_per_ip"`
+	TemporaryBanDuration    time.Duration `json:"temporary_ban_duration"`
+	ConnectionFloodInterval time.Duration `json:"connection_flood_interval"`
+	ConnectionFloodCount    int           `json:"connection_flood_count"`
+	GlobalConnectionRate    int           `json:"global_connection_rate"` // all IPs, per flood interval
+	ProgressiveBanEnabled   bool          `json:"progressive_ban_enabled"`
+	MaxBanDuration          time.Duration `json:"max_ban_duration"`
+	EnableLogging           bool          `json:"enable_logging"`
 }
 
-// ClientTracker tracks client behavior for DoS protection
-type ClientTracker struct {
-	connectionCount    int                 // Number of current connections
-	failedAuthAttempts int                 // Number of failed authentication attempts
-	lastActivity       time.Time           // Last activity time
-	banExpiry          time.Time           // When the ban expires
-	connections        map[string]struct{} // Track unique connections per client
-	violationCount     int                 // Number of rate violations
-	temporaryBanCount  int                 // Number of times client has been banned
-	mutex              sync.Mutex          // Mutex for thread safety
+// tracker holds the counters of one address or one client.
+type tracker struct {
+	windowStart time.Time
+	attempts    int // connection attempts in the window
+	publishes   int
+	subscribes  int
+	bytes       int
+	connections int         // open connections
+	recent      []time.Time // connection times inside the flood interval
+	violations  int
+	bans        int
+	bannedUntil time.Time
+	lastSeen    time.Time
 }
 
-// IPTracker tracks IP address behavior
-type IPTracker struct {
-	connectionCount    int                 // Number of current connections
-	connectionAttempts int                 // Connection attempts in current window
-	lastConnectionTime time.Time           // Last connection time
-	recentConnections  []time.Time         // Recent connections for flood detection
-	clientIDs          map[string]struct{} // Client IDs associated with this IP
-	banExpiry          time.Time           // When the ban expires
-	violationCount     int                 // Number of violations
-	temporaryBanCount  int                 // Number of times IP has been banned
-	mutex              sync.Mutex          // Mutex for thread safety
-}
+type connection struct{ ip, clientID string }
 
-// DoSProtectionPlugin is a plugin for advanced DoS protection
+// DoSProtectionPlugin rejects events that go over a limit and bans repeat offenders for a while.
 type DoSProtectionPlugin struct {
 	*plugin.BasePlugin
-	config                  *DoSConfig
-	ipTrackers              map[string]*IPTracker     // Track IPs
-	clientTrackers          map[string]*ClientTracker // Track clients
-	bannedIPs               map[string]time.Time      // Banned IPs and expiry times
-	bannedClients           map[string]time.Time      // Banned clients and expiry times
-	ipWhitelist             []*net.IPNet              // IP whitelist
-	globalConnections       int                       // Total current connections
-	startTime               time.Time                 // Plugin start time
-	cleanupTicker           *time.Ticker              // Ticker for cleanup routine
-	metricsMutex            sync.RWMutex              // Mutex for metrics
-	connectionRateMutex     sync.Mutex                // Mutex for connection rate tracking
-	recentGlobalConnections []time.Time               // Track global connection times
-	mutex                   sync.RWMutex              // General mutex
-	active                  bool                      // Is plugin active
+	config    DoSConfig
+	whitelist []netip.Prefix
+	now       func() time.Time
+
+	// mu protects every field below. One lock for all trackers: the checks are short, and
+	// nested tracker locks were the cause of the earlier deadlock.
+	mu           sync.Mutex
+	ips          map[string]*tracker
+	clients      map[string]*tracker
+	open         map[string]connection // by connection ID
+	globalRecent []time.Time
+	stop         chan struct{}
+	stopped      chan struct{}
 }
 
-// NewDoSProtectionPlugin creates a new DoS protection plugin
+// NewDoSProtectionPlugin creates the plugin. It allows everything until Initialize is called.
 func NewDoSProtectionPlugin() *DoSProtectionPlugin {
 	p := &DoSProtectionPlugin{
-		BasePlugin:     plugin.NewBasePlugin("dos_protection", "Advanced DoS Protection", "1.0.0", "GoMQTT Team"),
-		ipTrackers:     make(map[string]*IPTracker),
-		clientTrackers: make(map[string]*ClientTracker),
-		bannedIPs:      make(map[string]time.Time),
-		bannedClients:  make(map[string]time.Time),
-		startTime:      time.Now(),
-		active:         true,
+		BasePlugin: plugin.NewBasePlugin("dos_protection", "Advanced DoS Protection", "2.0.0", "GoMQTT Team"),
+		now:        time.Now,
+		ips:        make(map[string]*tracker),
+		clients:    make(map[string]*tracker),
+		open:       make(map[string]connection),
 	}
-
-	// Register event handlers
 	p.RegisterEventHandler(plugin.EventClientConnect, p.handleClientConnect)
 	p.RegisterEventHandler(plugin.EventClientDisconnect, p.handleClientDisconnect)
 	p.RegisterEventHandler(plugin.EventMessagePublish, p.handleMessagePublish)
 	p.RegisterEventHandler(plugin.EventSubscribe, p.handleSubscribe)
-
 	return p
 }
 
-// Initialize initializes the DoS protection plugin
+// Initialize validates the configuration and starts the cleanup loop.
 func (p *DoSProtectionPlugin) Initialize(rawConfig any) error {
-	// Parse configuration
-	config, ok := rawConfig.(*DoSConfig)
-	if !ok {
-		return fmt.Errorf("invalid configuration type for DoS protection plugin")
+	raw, ok := rawConfig.(*DoSConfig)
+	if !ok || raw == nil {
+		return fmt.Errorf("dos_protection: configuration must be *DoSConfig, got %T", rawConfig)
+	}
+	config := *raw
+	if config.WindowSize <= 0 {
+		config.WindowSize = defaultWindowSeconds
+	}
+	if config.TemporaryBanDuration <= 0 {
+		config.TemporaryBanDuration = defaultBan
+	}
+	if config.ConnectionFloodInterval <= 0 {
+		config.ConnectionFloodInterval = defaultFloodInterval
+	}
+	if config.MaxBanDuration <= 0 {
+		config.MaxBanDuration = defaultMaxBan
+	}
+	whitelist, err := parseWhitelist(config.IPWhitelist)
+	if err != nil {
+		return err
 	}
 
-	p.config = config
-
-	// Set default values if not specified
-	if p.config.WindowSize <= 0 {
-		p.config.WindowSize = 60 // Default 60 seconds
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stop != nil {
+		return errors.New("dos_protection: already initialized")
 	}
-	if p.config.TemporaryBanDuration <= 0 {
-		p.config.TemporaryBanDuration = 5 * time.Minute // Default 5 minutes
-	}
-	if p.config.ConnectionFloodInterval <= 0 {
-		p.config.ConnectionFloodInterval = 10 * time.Second // Default 10 seconds
-	}
-	if p.config.MaxBanDuration <= 0 {
-		p.config.MaxBanDuration = 24 * time.Hour // Default 24 hours
-	}
-
-	// Parse IP whitelist
-	for _, cidr := range config.IPWhitelist {
-		_, ipNet, err := net.ParseCIDR(cidr)
-		if err != nil {
-			// Try as a single IP address
-			ip := net.ParseIP(cidr)
-			if ip == nil {
-				log.Printf("Invalid IP or CIDR in whitelist: %s", cidr)
-				continue
-			}
-
-			// Convert to CIDR with full mask
-			if ip.To4() != nil {
-				ipNet = &net.IPNet{IP: ip, Mask: net.CIDRMask(32, 32)}
-			} else {
-				ipNet = &net.IPNet{IP: ip, Mask: net.CIDRMask(128, 128)}
-			}
-		}
-		p.ipWhitelist = append(p.ipWhitelist, ipNet)
-	}
-
-	// Start cleanup routine
-	p.cleanupTicker = time.NewTicker(time.Duration(p.config.WindowSize) * time.Second)
-	go p.startCleanupRoutine()
-
-	log.Printf("DoS protection plugin initialized with connection_rate=%d, global_rate=%d",
-		config.ConnectionRate, config.GlobalConnectionRate)
+	p.config, p.whitelist = config, whitelist
+	p.stop, p.stopped = make(chan struct{}), make(chan struct{})
+	go p.cleanupLoop(time.Duration(config.WindowSize)*time.Second, p.stop, p.stopped)
 	return nil
 }
 
-// isWhitelisted checks if an IP is in the whitelist
-func (p *DoSProtectionPlugin) isWhitelisted(ipStr string) bool {
-	ip := net.ParseIP(ipStr)
-	if ip == nil {
+func parseWhitelist(entries []string) ([]netip.Prefix, error) {
+	prefixes := make([]netip.Prefix, 0, len(entries))
+	for _, entry := range entries {
+		if addr, err := netip.ParseAddr(entry); err == nil {
+			prefixes = append(prefixes, netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen()))
+			continue
+		}
+		prefix, err := netip.ParsePrefix(entry)
+		if err != nil {
+			return nil, fmt.Errorf("dos_protection: whitelist entry %q is not an IP address or CIDR range", entry)
+		}
+		prefixes = append(prefixes, prefix.Masked())
+	}
+	return prefixes, nil
+}
+
+func (p *DoSProtectionPlugin) whitelisted(ip string) bool {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
 		return false
 	}
-
-	for _, ipNet := range p.ipWhitelist {
-		if ipNet.Contains(ip) {
+	for _, prefix := range p.whitelist {
+		if prefix.Contains(addr.Unmap()) {
 			return true
 		}
 	}
 	return false
 }
 
-// isIPBanned checks if an IP is currently banned
-func (p *DoSProtectionPlugin) isIPBanned(ipStr string) bool {
-	p.mutex.RLock()
-	defer p.mutex.RUnlock()
-
-	expiryTime, banned := p.bannedIPs[ipStr]
-	return banned && time.Now().Before(expiryTime)
-}
-
-// isClientBanned checks if a client is currently banned
-func (p *DoSProtectionPlugin) isClientBanned(clientID string) bool {
-	p.mutex.RLock()
-	defer p.mutex.RUnlock()
-
-	expiryTime, banned := p.bannedClients[clientID]
-	return banned && time.Now().Before(expiryTime)
-}
-
-// banIP temporarily bans an IP address
-func (p *DoSProtectionPlugin) banIP(ipStr string) {
-	p.mutex.Lock()
-	defer p.mutex.Unlock()
-
-	// Get existing tracker or create a new one
-	tracker, exists := p.ipTrackers[ipStr]
-	if !exists {
-		tracker = &IPTracker{
-			lastConnectionTime: time.Now(),
-			clientIDs:          make(map[string]struct{}),
-		}
-		p.ipTrackers[ipStr] = tracker
-	}
-
-	tracker.mutex.Lock()
-	defer tracker.mutex.Unlock()
-
-	// Calculate ban duration with progressive penalties
-	banDuration := p.config.TemporaryBanDuration
-	if p.config.ProgressiveBanEnabled && tracker.temporaryBanCount > 0 {
-		// Double ban duration for each previous ban, up to max
-		multiplier := 1 << uint(tracker.temporaryBanCount) // 2^temporaryBanCount
-		banDuration = p.config.TemporaryBanDuration * time.Duration(multiplier)
-
-		// Cap at maximum ban duration
-		if banDuration > p.config.MaxBanDuration {
-			banDuration = p.config.MaxBanDuration
-		}
-	}
-
-	// Record ban
-	p.bannedIPs[ipStr] = time.Now().Add(banDuration)
-	tracker.temporaryBanCount++
-
-	if p.config.EnableLogging {
-		log.Printf("IP %s banned for %v due to DoS protection violation (violation #%d)",
-			ipStr, banDuration, tracker.temporaryBanCount)
-	}
-}
-
-// banClient temporarily bans a client
-func (p *DoSProtectionPlugin) banClient(clientID string) {
-	p.mutex.Lock()
-	defer p.mutex.Unlock()
-
-	// Get existing tracker or create a new one
-	tracker, exists := p.clientTrackers[clientID]
-	if !exists {
-		tracker = &ClientTracker{
-			lastActivity: time.Now(),
-			connections:  make(map[string]struct{}),
-		}
-		p.clientTrackers[clientID] = tracker
-	}
-
-	tracker.mutex.Lock()
-	defer tracker.mutex.Unlock()
-
-	// Calculate ban duration with progressive penalties
-	banDuration := p.config.TemporaryBanDuration
-	if p.config.ProgressiveBanEnabled && tracker.temporaryBanCount > 0 {
-		// Double ban duration for each previous ban, up to max
-		multiplier := 1 << uint(tracker.temporaryBanCount) // 2^temporaryBanCount
-		banDuration = p.config.TemporaryBanDuration * time.Duration(multiplier)
-
-		// Cap at maximum ban duration
-		if banDuration > p.config.MaxBanDuration {
-			banDuration = p.config.MaxBanDuration
-		}
-	}
-
-	// Record ban
-	p.bannedClients[clientID] = time.Now().Add(banDuration)
-	tracker.temporaryBanCount++
-
-	if p.config.EnableLogging {
-		log.Printf("Client %s banned for %v due to DoS protection violation (violation #%d)",
-			clientID, banDuration, tracker.temporaryBanCount)
-	}
-}
-
-// checkGlobalConnectionRate checks if global connection rate is exceeded
-func (p *DoSProtectionPlugin) checkGlobalConnectionRate() bool {
-	p.connectionRateMutex.Lock()
-	defer p.connectionRateMutex.Unlock()
-
-	now := time.Now()
-
-	// Remove connections outside the flood interval window
-	cutoff := now.Add(-p.config.ConnectionFloodInterval)
-	newConnections := []time.Time{}
-
-	for _, t := range p.recentGlobalConnections {
-		if t.After(cutoff) {
-			newConnections = append(newConnections, t)
-		}
-	}
-
-	// Add current connection time
-	newConnections = append(newConnections, now)
-	p.recentGlobalConnections = newConnections
-
-	// Check if we're over the global rate limit
-	return p.config.GlobalConnectionRate > 0 && len(p.recentGlobalConnections) > p.config.GlobalConnectionRate
-}
-
-// checkConnectionFlood checks if an IP is flooding with connections
-func (p *DoSProtectionPlugin) checkConnectionFlood(ipStr string) bool {
-	tracker, exists := p.ipTrackers[ipStr]
-	if !exists {
-		return false
-	}
-
-	tracker.mutex.Lock()
-	defer tracker.mutex.Unlock()
-
-	now := time.Now()
-
-	// Remove connections outside the flood interval window
-	cutoff := now.Add(-p.config.ConnectionFloodInterval)
-	newConnections := []time.Time{}
-
-	for _, t := range tracker.recentConnections {
-		if t.After(cutoff) {
-			newConnections = append(newConnections, t)
-		}
-	}
-
-	// Add current connection time
-	newConnections = append(newConnections, now)
-	tracker.recentConnections = newConnections
-
-	// Check if connection count exceeds flood threshold
-	return p.config.ConnectionFloodCount > 0 && len(newConnections) > p.config.ConnectionFloodCount
-}
-
-// handleClientConnect handles client connect events with DoS protection
 func (p *DoSProtectionPlugin) handleClientConnect(ctx *plugin.Context) error {
-	if !p.active {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ip := ctx.IP()
+	if p.stop == nil || ip == "" || p.whitelisted(ip) {
 		return nil
 	}
+	now := p.now()
+	address, client := p.lookup(p.ips, ip, now), p.lookup(p.clients, ctx.ClientID, now)
+	if now.Before(address.bannedUntil) || now.Before(client.bannedUntil) {
+		return errors.New("connection rejected: temporarily banned")
+	}
 
-	// Extract client IP from properties
-	ipStr, ok := ctx.Properties["ip"].(string)
+	interval := p.config.ConnectionFloodInterval
+	p.globalRecent = append(since(p.globalRecent, now.Add(-interval)), now)
+	if over(len(p.globalRecent), p.config.GlobalConnectionRate) {
+		return errors.New("connection rejected: global connection rate exceeded")
+	}
+	address.recent = append(since(address.recent, now.Add(-interval)), now)
+	if over(len(address.recent), p.config.ConnectionFloodCount) {
+		p.ban(address, "ip", ip, now)
+		return errors.New("connection rejected: connection flood")
+	}
+	address.attempts++
+	if over(address.attempts, p.config.ConnectionRate) {
+		p.violation(address, "ip", ip, now)
+		return errors.New("connection rejected: connection rate exceeded")
+	}
+	if over(address.connections+1, p.config.MaxConnectionsPerIP) {
+		return errors.New("connection rejected: too many connections from this address")
+	}
+
+	if id := ctx.ConnectionID(); id != "" {
+		p.open[id] = connection{ip: ip, clientID: ctx.ClientID}
+		address.connections++
+		client.connections++
+	}
+	return nil
+}
+
+// handleClientDisconnect only counts connections that this plugin accepted.
+func (p *DoSProtectionPlugin) handleClientDisconnect(ctx *plugin.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	conn, ok := p.open[ctx.ConnectionID()]
 	if !ok {
 		return nil
 	}
-
-	// Skip whitelisted IPs
-	if p.isWhitelisted(ipStr) {
-		return nil
-	}
-
-	// Check if IP is banned
-	if p.isIPBanned(ipStr) {
-		return fmt.Errorf("connection rejected: IP %s is temporarily banned", ipStr)
-	}
-
-	// Check if client is banned
-	if ctx.ClientID != "" && p.isClientBanned(ctx.ClientID) {
-		return fmt.Errorf("connection rejected: client %s is temporarily banned", ctx.ClientID)
-	}
-
-	// Check global connection rate
-	if p.checkGlobalConnectionRate() {
-		if p.config.EnableLogging {
-			log.Printf("Global connection rate exceeded, rejecting connection from %s", ipStr)
-		}
-		return fmt.Errorf("connection rejected: global connection rate exceeded")
-	}
-
-	// Update IP tracking
-	p.mutex.Lock()
-	tracker, exists := p.ipTrackers[ipStr]
-	if !exists {
-		tracker = &IPTracker{
-			lastConnectionTime: time.Now(),
-			clientIDs:          make(map[string]struct{}),
-		}
-		p.ipTrackers[ipStr] = tracker
-	}
-	p.mutex.Unlock()
-
-	tracker.mutex.Lock()
-
-	// Check for connection flooding
-	if p.checkConnectionFlood(ipStr) {
-		tracker.mutex.Unlock()
-		p.banIP(ipStr)
-		return fmt.Errorf("connection rejected: connection flood detected from IP %s", ipStr)
-	}
-
-	// Check connection rate per window
-	windowSize := p.config.WindowSize
-	if windowSize <= 0 {
-		windowSize = 60 // Default to 60 seconds
-	}
-
-	// Reset counter if window has elapsed
-	if time.Since(tracker.lastConnectionTime).Seconds() > float64(windowSize) {
-		tracker.connectionAttempts = 0
-		tracker.lastConnectionTime = time.Now()
-	}
-
-	// Increment and check connection attempt counter
-	tracker.connectionAttempts++
-
-	// Check connection rate
-	if p.config.ConnectionRate > 0 && tracker.connectionAttempts > p.config.ConnectionRate {
-		tracker.violationCount++
-
-		// If configured, automatically ban after multiple violations
-		if tracker.violationCount >= 3 {
-			tracker.mutex.Unlock()
-			p.banIP(ipStr)
-			return fmt.Errorf("connection rejected: connection rate exceeded for IP %s", ipStr)
-		}
-
-		tracker.mutex.Unlock()
-		return fmt.Errorf("connection rate exceeded for IP %s", ipStr)
-	}
-
-	// Check max connections per IP
-	if p.config.MaxConnectionsPerIP > 0 && tracker.connectionCount >= p.config.MaxConnectionsPerIP {
-		tracker.violationCount++
-		tracker.mutex.Unlock()
-		return fmt.Errorf("maximum connections per IP exceeded for %s", ipStr)
-	}
-
-	// Update connection count
-	tracker.connectionCount++
-
-	// Associate client ID with IP
-	if ctx.ClientID != "" {
-		tracker.clientIDs[ctx.ClientID] = struct{}{}
-	}
-	tracker.mutex.Unlock()
-
-	// Update client tracking
-	if ctx.ClientID != "" {
-		p.mutex.Lock()
-		clientTracker, exists := p.clientTrackers[ctx.ClientID]
-		if !exists {
-			clientTracker = &ClientTracker{
-				lastActivity: time.Now(),
-				connections:  make(map[string]struct{}),
-			}
-			p.clientTrackers[ctx.ClientID] = clientTracker
-		}
-		p.mutex.Unlock()
-
-		clientTracker.mutex.Lock()
-		clientTracker.connectionCount++
-		// Store unique connection identifier (could use session ID or similar)
-		connID := fmt.Sprintf("%s-%d", ipStr, time.Now().UnixNano())
-		clientTracker.connections[connID] = struct{}{}
-		clientTracker.mutex.Unlock()
-	}
-
-	// Update global connection count
-	p.metricsMutex.Lock()
-	p.globalConnections++
-	p.metricsMutex.Unlock()
-
+	delete(p.open, ctx.ConnectionID())
+	now := p.now()
+	p.lookup(p.ips, conn.ip, now).connections--
+	p.lookup(p.clients, conn.clientID, now).connections--
 	return nil
 }
 
-// handleClientDisconnect handles client disconnect events
-func (p *DoSProtectionPlugin) handleClientDisconnect(ctx *plugin.Context) error {
-	if !p.active {
-		return nil
-	}
-
-	// Update client tracking
-	if ctx.ClientID != "" {
-		p.mutex.RLock()
-		clientTracker, exists := p.clientTrackers[ctx.ClientID]
-		p.mutex.RUnlock()
-
-		if exists {
-			clientTracker.mutex.Lock()
-			if clientTracker.connectionCount > 0 {
-				clientTracker.connectionCount--
-			}
-			clientTracker.lastActivity = time.Now()
-			clientTracker.mutex.Unlock()
-		}
-	}
-
-	// Update IP connection count if available
-	ipStr, ok := ctx.Properties["ip"].(string)
-	if ok {
-		p.mutex.RLock()
-		ipTracker, exists := p.ipTrackers[ipStr]
-		p.mutex.RUnlock()
-
-		if exists {
-			ipTracker.mutex.Lock()
-			if ipTracker.connectionCount > 0 {
-				ipTracker.connectionCount--
-			}
-			ipTracker.mutex.Unlock()
-		}
-	}
-
-	// Update global connection count
-	p.metricsMutex.Lock()
-	if p.globalConnections > 0 {
-		p.globalConnections--
-	}
-	p.metricsMutex.Unlock()
-
-	return nil
-}
-
-// handleMessagePublish handles message publish events with DoS protection
 func (p *DoSProtectionPlugin) handleMessagePublish(ctx *plugin.Context) error {
-	if !p.active || p.config.PublishRate <= 0 {
-		return nil
-	}
-
-	// Skip if client ID is not set
-	if ctx.ClientID == "" {
-		return nil
-	}
-
-	// Check if client is banned
-	if p.isClientBanned(ctx.ClientID) {
-		return fmt.Errorf("publish rejected: client %s is temporarily banned", ctx.ClientID)
-	}
-
-	// Get or create client tracker
-	p.mutex.Lock()
-	tracker, exists := p.clientTrackers[ctx.ClientID]
-	if !exists {
-		tracker = &ClientTracker{
-			lastActivity: time.Now(),
-			connections:  make(map[string]struct{}),
-		}
-		p.clientTrackers[ctx.ClientID] = tracker
-	}
-	p.mutex.Unlock()
-
-	tracker.mutex.Lock()
-	defer tracker.mutex.Unlock()
-
-	// Check message rate
-	windowSize := p.config.WindowSize
-	if windowSize <= 0 {
-		windowSize = 60
-	}
-
-	// Count as violation and potentially ban after multiple violations
-	if ctx.Properties != nil {
-		if msgRate, ok := ctx.Properties["message_rate"].(int); ok && msgRate > p.config.PublishRate {
-			tracker.violationCount++
-
-			if tracker.violationCount >= 3 {
-				tracker.mutex.Unlock() // Unlock before ban to prevent deadlock
-				p.banClient(ctx.ClientID)
-				return fmt.Errorf("publish rate exceeded for client %s", ctx.ClientID)
-			}
-
-			return fmt.Errorf("publish rate warning for client %s", ctx.ClientID)
-		}
-	}
-
-	// Check byte rate if applicable
-	if p.config.ByteRate > 0 && ctx.Payload != nil {
-		if ctx.Properties != nil {
-			if byteRate, ok := ctx.Properties["byte_rate"].(int); ok && byteRate > p.config.ByteRate {
-				tracker.violationCount++
-
-				if tracker.violationCount >= 3 {
-					tracker.mutex.Unlock() // Unlock before ban to prevent deadlock
-					p.banClient(ctx.ClientID)
-					return fmt.Errorf("byte rate exceeded for client %s", ctx.ClientID)
-				}
-
-				return fmt.Errorf("byte rate warning for client %s", ctx.ClientID)
-			}
-		}
-	}
-
-	tracker.lastActivity = time.Now()
-	return nil
+	return p.count(ctx, "publish", func(t *tracker) bool {
+		t.publishes++
+		t.bytes += len(ctx.Payload)
+		return over(t.publishes, p.config.PublishRate) || over(t.bytes, p.config.ByteRate)
+	})
 }
 
-// handleSubscribe handles subscribe events with DoS protection
 func (p *DoSProtectionPlugin) handleSubscribe(ctx *plugin.Context) error {
-	if !p.active || p.config.SubscribeRate <= 0 {
+	return p.count(ctx, "subscribe", func(t *tracker) bool {
+		t.subscribes++
+		return over(t.subscribes, p.config.SubscribeRate)
+	})
+}
+
+// count runs exceeded with the lock held and turns a hit into a rejection.
+func (p *DoSProtectionPlugin) count(ctx *plugin.Context, action string, exceeded func(*tracker) bool) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stop == nil || ctx.ClientID == "" || p.whitelisted(ctx.IP()) {
 		return nil
 	}
-
-	// Skip if client ID is not set
-	if ctx.ClientID == "" {
-		return nil
+	now := p.now()
+	t := p.lookup(p.clients, ctx.ClientID, now)
+	if now.Before(t.bannedUntil) {
+		return fmt.Errorf("%s rejected: temporarily banned", action)
 	}
-
-	// Check if client is banned
-	if p.isClientBanned(ctx.ClientID) {
-		return fmt.Errorf("subscribe rejected: client %s is temporarily banned", ctx.ClientID)
+	if exceeded(t) {
+		p.violation(t, "client", ctx.ClientID, now)
+		return fmt.Errorf("%s rejected: rate exceeded", action)
 	}
-
-	// Get or create client tracker
-	p.mutex.Lock()
-	tracker, exists := p.clientTrackers[ctx.ClientID]
-	if !exists {
-		tracker = &ClientTracker{
-			lastActivity: time.Now(),
-			connections:  make(map[string]struct{}),
-		}
-		p.clientTrackers[ctx.ClientID] = tracker
-	}
-	p.mutex.Unlock()
-
-	tracker.mutex.Lock()
-	defer tracker.mutex.Unlock()
-
-	// Check subscription rate
-	windowSize := p.config.WindowSize
-	if windowSize <= 0 {
-		windowSize = 60
-	}
-
-	// Count as violation and potentially ban after multiple violations
-	if ctx.Properties != nil {
-		if subRate, ok := ctx.Properties["subscribe_rate"].(int); ok && subRate > p.config.SubscribeRate {
-			tracker.violationCount++
-
-			if tracker.violationCount >= 3 {
-				tracker.mutex.Unlock() // Unlock before ban to prevent deadlock
-				p.banClient(ctx.ClientID)
-				return fmt.Errorf("subscribe rate exceeded for client %s", ctx.ClientID)
-			}
-
-			return fmt.Errorf("subscribe rate warning for client %s", ctx.ClientID)
-		}
-	}
-
-	tracker.lastActivity = time.Now()
 	return nil
 }
 
-// startCleanupRoutine starts a goroutine to periodically clean up trackers and expired bans
-func (p *DoSProtectionPlugin) startCleanupRoutine() {
-	for range p.cleanupTicker.C {
-		if !p.active {
-			break
-		}
+// lookup returns the tracker of key and starts a new window when the old one is over.
+func (p *DoSProtectionPlugin) lookup(trackers map[string]*tracker, key string, now time.Time) *tracker {
+	t, ok := trackers[key]
+	if !ok {
+		t = &tracker{windowStart: now}
+		trackers[key] = t
+	}
+	if now.Sub(t.windowStart) >= p.window() {
+		t.windowStart = now
+		t.attempts, t.publishes, t.subscribes, t.bytes = 0, 0, 0, 0
+	}
+	t.lastSeen = now
+	return t
+}
 
-		p.cleanupExpiredBans()
-		p.cleanupInactiveTrackers()
+func (p *DoSProtectionPlugin) window() time.Duration {
+	return time.Duration(p.config.WindowSize) * time.Second
+}
+
+func (p *DoSProtectionPlugin) violation(t *tracker, kind, key string, now time.Time) {
+	t.violations++
+	if t.violations >= violationsBeforeBan {
+		p.ban(t, kind, key, now)
 	}
 }
 
-// cleanupExpiredBans removes expired bans
-func (p *DoSProtectionPlugin) cleanupExpiredBans() {
-	p.mutex.Lock()
-	defer p.mutex.Unlock()
+func (p *DoSProtectionPlugin) ban(t *tracker, kind, key string, now time.Time) {
+	duration := p.config.TemporaryBanDuration
+	if p.config.ProgressiveBanEnabled {
+		for range min(t.bans, maxProgressiveDoubles) {
+			if duration >= p.config.MaxBanDuration {
+				break
+			}
+			duration *= 2
+		}
+	}
+	duration = min(duration, p.config.MaxBanDuration)
+	t.bans++
+	t.violations = 0
+	t.bannedUntil = now.Add(duration)
+	if p.config.EnableLogging {
+		slog.Warn("temporary ban", "kind", kind, "key", key, "duration", duration, "count", t.bans)
+	}
+}
 
-	now := time.Now()
+func (p *DoSProtectionPlugin) cleanupLoop(every time.Duration, stop <-chan struct{}, stopped chan<- struct{}) {
+	defer close(stopped)
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			p.cleanup()
+		}
+	}
+}
 
-	// Clean up expired IP bans
-	for ip, expiry := range p.bannedIPs {
-		if now.After(expiry) {
-			delete(p.bannedIPs, ip)
-			if p.config.EnableLogging {
-				log.Printf("Ban expired for IP %s", ip)
+// cleanup forgets idle trackers. A ban count outlives its ban by MaxBanDuration, so that a
+// repeat offender still gets the longer ban.
+func (p *DoSProtectionPlugin) cleanup() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.now()
+	for _, trackers := range []map[string]*tracker{p.ips, p.clients} {
+		for key, t := range trackers {
+			keepUntil := t.lastSeen.Add(2 * p.window())
+			if t.bans > 0 {
+				keepUntil = t.bannedUntil.Add(p.config.MaxBanDuration)
+			}
+			if t.connections == 0 && now.After(keepUntil) {
+				delete(trackers, key)
 			}
 		}
 	}
-
-	// Clean up expired client bans
-	for clientID, expiry := range p.bannedClients {
-		if now.After(expiry) {
-			delete(p.bannedClients, clientID)
-			if p.config.EnableLogging {
-				log.Printf("Ban expired for client %s", clientID)
-			}
-		}
-	}
 }
 
-// cleanupInactiveTrackers removes inactive trackers to prevent memory leaks
-func (p *DoSProtectionPlugin) cleanupInactiveTrackers() {
-	p.mutex.Lock()
-	defer p.mutex.Unlock()
-
-	now := time.Now()
-	inactivityThreshold := time.Duration(p.config.WindowSize*2) * time.Second
-
-	// Clean up inactive IP trackers
-	for ip, tracker := range p.ipTrackers {
-		tracker.mutex.Lock()
-		inactive := tracker.connectionCount == 0 && now.Sub(tracker.lastConnectionTime) > inactivityThreshold
-		tracker.mutex.Unlock()
-
-		if inactive {
-			delete(p.ipTrackers, ip)
-		}
-	}
-
-	// Clean up inactive client trackers
-	for clientID, tracker := range p.clientTrackers {
-		tracker.mutex.Lock()
-		inactive := tracker.connectionCount == 0 && now.Sub(tracker.lastActivity) > inactivityThreshold
-		tracker.mutex.Unlock()
-
-		if inactive {
-			delete(p.clientTrackers, clientID)
-		}
-	}
-}
-
-// Shutdown stops the DoS protection plugin
+// Shutdown ends the cleanup loop. The plugin allows everything afterwards.
 func (p *DoSProtectionPlugin) Shutdown() error {
-	p.mutex.Lock()
-	p.active = false
-	p.mutex.Unlock()
-
-	if p.cleanupTicker != nil {
-		p.cleanupTicker.Stop()
+	p.mu.Lock()
+	stop, stopped := p.stop, p.stopped
+	p.stop = nil
+	p.mu.Unlock()
+	if stop != nil {
+		close(stop)
+		<-stopped
 	}
-
-	log.Printf("DoS protection plugin shut down")
 	return nil
 }
 
-// New creates a new DoS protection plugin instance
-func New() any {
-	return NewDoSProtectionPlugin()
+// New creates a plugin instance for the plugin loader.
+func New() any { return NewDoSProtectionPlugin() }
+
+func over(count, limit int) bool { return limit > 0 && count > limit }
+
+func since(times []time.Time, cutoff time.Time) []time.Time {
+	kept := times[:0]
+	for _, t := range times {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	return kept
 }

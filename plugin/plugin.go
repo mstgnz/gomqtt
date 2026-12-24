@@ -2,7 +2,14 @@ package plugin
 
 import (
 	"fmt"
+	"slices"
 	"sync"
+)
+
+// Keys the broker sets in Context.Properties
+const (
+	PropertyIP           = "ip"            // string, remote address without the port
+	PropertyConnectionID = "connection_id" // string, unique per network connection
 )
 
 // Event types for the plugin system
@@ -28,6 +35,17 @@ type Context struct {
 	Properties map[string]any
 }
 
+// IP returns the remote address of the client, or "" when the event has none.
+func (c *Context) IP() string { return c.property(PropertyIP) }
+
+// ConnectionID identifies the network connection. Two connections of one client differ.
+func (c *Context) ConnectionID() string { return c.property(PropertyConnectionID) }
+
+func (c *Context) property(key string) string {
+	value, _ := c.Properties[key].(string)
+	return value
+}
+
 // Handler is a function that processes events
 type Handler func(ctx *Context) error
 
@@ -43,7 +61,8 @@ type Plugin struct {
 // PluginRegistry manages the plugins
 type PluginRegistry struct {
 	plugins map[string]*Plugin
-	mutex   sync.RWMutex
+	order   []string     // names in registration order
+	mutex   sync.RWMutex // protects plugins and order
 }
 
 // NewPluginRegistry creates a new plugin registry
@@ -63,6 +82,7 @@ func (r *PluginRegistry) Register(p *Plugin) error {
 	}
 
 	r.plugins[p.Name] = p
+	r.order = append(r.order, p.Name)
 	return nil
 }
 
@@ -76,27 +96,33 @@ func (r *PluginRegistry) Unregister(name string) error {
 	}
 
 	delete(r.plugins, name)
+	r.order = slices.DeleteFunc(r.order, func(n string) bool { return n == name })
 	return nil
 }
 
-// TriggerEvent triggers an event on all registered plugins
+// TriggerEvent runs the handlers of every plugin in registration order. The broker refuses a
+// connect, publish or subscribe when a handler returns an error.
 func (r *PluginRegistry) TriggerEvent(ctx *Context) []error {
-	r.mutex.RLock()
-	defer r.mutex.RUnlock()
-
-	var errors []error
-
-	for _, p := range r.plugins {
-		if handlers, ok := p.Handlers[ctx.Event]; ok {
-			for _, handler := range handlers {
-				if err := handler(ctx); err != nil {
-					errors = append(errors, fmt.Errorf("plugin %s error: %w", p.Name, err))
-				}
+	var errs []error
+	for _, p := range r.snapshot() {
+		for _, handler := range p.Handlers[ctx.Event] {
+			if err := handler(ctx); err != nil {
+				errs = append(errs, fmt.Errorf("plugin %s error: %w", p.Name, err))
 			}
 		}
 	}
+	return errs
+}
 
-	return errors
+// snapshot lets handlers run without the registry lock, so a handler may change the registry.
+func (r *PluginRegistry) snapshot() []*Plugin {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	plugins := make([]*Plugin, 0, len(r.order))
+	for _, name := range r.order {
+		plugins = append(plugins, r.plugins[name])
+	}
+	return plugins
 }
 
 // NewPlugin creates a new plugin

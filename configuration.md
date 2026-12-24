@@ -1,390 +1,185 @@
-# 🔧 GoMQTT Configuration Guide
+# GoMQTT Configuration Guide
 
-This document details the configuration options available for GoMQTT.
+GoMQTT reads its settings in this order. A later step wins.
 
-## Configuration Methods
+1. Built-in defaults
+2. A JSON file: `config/default.json`, or the file given with `-config`
+3. Environment variables with the names in the table below
 
-GoMQTT can be configured through:
+`-config` is the only flag of the broker. JSON has no comments, so the explanations here are in
+tables. The broker checks all settings at start and refuses to run with an unsafe, impossible or
+unknown one. A file from version 1 needs an update when it has settings that are gone.
 
-1. JSON configuration file
-2. Environment variables
-3. Command-line flags
+## The minimum
 
-## JSON Configuration
-
-The primary configuration method is through a JSON file. By default, GoMQTT looks for a configuration file at `config/default.json`. You can specify a different file using the `-config` flag when starting the broker.
-
-### Basic Configuration Example
-
-```json
-{
-  "mqtt": {
-    "host": "0.0.0.0",
-    "port": 1883,
-    "max_connections": 1000,
-    "max_message_size": 16384,
-    "allow_anonymous": false
-  },
-  "api": {
-    "enabled": true,
-    "host": "0.0.0.0",
-    "port": 8080
-  },
-  "logging": {
-    "level": "info",
-    "format": "text",
-    "file": ""
-  }
-}
+```bash
+export GOMQTT_AUTH_JWT_SECRET="$(openssl rand -base64 32)"
+export GOMQTT_DATABASE_PASSWORD=...   # of the PostgreSQL user "gomqtt"
+./gomqtt user create -admin NAME      # asks for the password
+./gomqtt
 ```
 
-## Configuration Sections
+There is no default secret and no default user. Keep the JWT secret: a new one ends all API tokens.
 
-### MQTT
+## Environment variables
 
-Controls the core MQTT broker behavior:
+Secrets belong here and not in the JSON file.
 
-```json
-{
-  "mqtt": {
-    "host": "0.0.0.0", // Listening address
-    "port": 1883, // MQTT port (default: 1883)
-    "max_connections": 10000, // Maximum concurrent connections
-    "max_message_size": 16384, // Maximum packet size in bytes
-    "allow_anonymous": false, // Allow anonymous connections
-    "connection_timeout": 60, // Connection timeout in seconds
-    "persistent_session": true // Enable persistent sessions
-  }
-}
-```
+| Variable | Setting |
+| --- | --- |
+| `GOMQTT_AUTH_JWT_SECRET` | `auth.jwt_secret`, at least 32 characters, required |
+| `GOMQTT_DATABASE_PASSWORD` | `database.password` |
+| `GOMQTT_OAUTH2_CLIENT_ID`, `GOMQTT_OAUTH2_CLIENT_SECRET` | `auth.oauth2.client_id`, `client_secret` |
+| `GOMQTT_DATABASE_HOST`, `_PORT`, `_USER`, `_NAME`, `_SSL_MODE` | `database.host`, `port`, `user`, `db_name`, `ssl_mode` |
+| `GOMQTT_STORAGE_TYPE` | `storage.type` |
+| `GOMQTT_MQTT_HOST`, `GOMQTT_API_HOST`, `GOMQTT_ADMIN_HOST`, `GOMQTT_METRICS_HOST` | `host` of that listener |
+| `GOMQTT_CLUSTER_NODE_ID`, `GOMQTT_CLUSTER_NODE_HOST` | `cluster.node_id`, `cluster.node_host` |
 
-### TLS/MQTTS
+## mqtt
 
-Configure secure MQTT connections:
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `host`, `port` | `0.0.0.0`, `1883` | MQTT over TCP |
+| `max_connections` | `1000` | open network connections over all listeners, also before the login |
+| `max_message_size` | `16384` | bytes of a packet after its fixed header |
+| `allow_anonymous` | `false` | accept clients without a username, see below |
+| `max_queue_size` | `100` | messages that wait for one slow client |
+| `retain_available` | `true` | store retained messages |
+| `rate_limiting.enabled` | `true` | |
+| `rate_limiting.connect_limit` | `5` | new connections per second and IP address, 0 = no limit |
+| `rate_limiting.publish_limit` | `100` | messages per second and client |
+| `rate_limiting.subscribe_limit` | `20` | topic filters per second and client |
+| `rate_limiting.burst_multiplier` | `2` | burst size as a multiple of the limit |
 
-```json
-{
-  "mqtt": {
-    "tls": {
-      "enabled": true,
-      "port": 8883, // Secure MQTT port (default: 8883)
-      "cert_file": "certs/server.crt",
-      "key_file": "certs/server.key",
-      "ca_file": "certs/ca.crt", // Optional CA for client verification
-      "verify_client": false, // Enable client certificate verification (mTLS)
-      "cipher_suites": [], // Optional list of cipher suites
-      "min_version": "TLS12" // Minimum TLS version (TLS10, TLS11, TLS12, TLS13)
-    }
-  }
-}
-```
+### mqtt.tls
 
-### WebSocket
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `enabled`, `port` | `false`, `8883` | MQTT over TLS |
+| `cert_file`, `key_file` | `certs/server.crt`, `certs/server.key` | server certificate |
+| `require_client_cert` | `false` | accept only clients with a certificate from `ca_cert_file` |
+| `ca_cert_file` | `certs/ca.crt` | |
 
-Configure WebSocket connections:
+### mqtt.websocket
 
-```json
-{
-  "mqtt": {
-    "websocket": {
-      "enabled": true,
-      "host": "0.0.0.0",
-      "port": 9001, // WebSocket port (default: 9001)
-      "path": "/mqtt", // WebSocket endpoint path
-      "origins": ["*"], // Allowed origins
-      "tls": {
-        "enabled": true,
-        "port": 9443, // Secure WebSocket port (default: 9443)
-        "cert_file": "certs/server.crt",
-        "key_file": "certs/server.key"
-      }
-    }
-  }
-}
-```
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `enabled`, `host`, `port`, `path` | `true`, `0.0.0.0`, `9001`, `/mqtt` | MQTT over WebSocket |
+| `allowed_origins` | `[]` | web pages that may connect, such as `https://app.example.com`. Empty allows only pages from the same host and port, `*` allows every page |
+| `tls.enabled`, `tls.port`, `tls.cert_file`, `tls.key_file` | `false`, `9443` | WebSocket over TLS |
 
-### Authentication
+### Clients without a username
 
-Configure user authentication methods:
+With `allow_anonymous: true` a client without a username connects. When storage is on, it gets the
+rights of the role named `anonymous`, which needs `auth.rbac.enabled`. Create that role to give it
+topics; without the role it may use none. With `storage.enabled: false` there are no users at all, and the REST API and the admin
+panel stay off.
 
-```json
-{
-  "auth": {
-    "enabled": true,
-    "anonymous": false, // Allow anonymous access
-    "default_user": "guest", // Default username for anonymous connections
-    "users_file": "config/users.json", // File containing username/password pairs
-    "jwt_secret": "your-jwt-secret-here", // Secret for JWT authentication
-    "jwt_expires": 24, // JWT expiration time in hours
-    "acl_file": "config/acl.json", // Access control list file
-    "password_hash": "bcrypt" // Password hashing algorithm (bcrypt, argon2)
-  }
-}
-```
+## api, admin, metrics
 
-### OAuth2 Authentication
+| Setting | `api` | `admin` | `metrics` |
+| --- | --- | --- | --- |
+| `enabled` | `true` | `true` | `false` |
+| `host` | `0.0.0.0` | `127.0.0.1` | `127.0.0.1` |
+| `port` | `8080` | `8081` | `9090` |
 
-Configure OAuth2 for authentication with identity providers:
+`metrics` also has `path` (`/metrics`) and `system_metrics_interval` (`15` seconds).
+
+All three speak plain HTTP. Put a TLS proxy in front before you open one to a network. The session
+cookie of the admin panel is `Secure`, so the login works over HTTPS or on localhost only. Each
+server handles at most 200 connections at a time.
+
+## trusted_proxies
+
+Behind a reverse proxy the broker sees the address of the proxy and not of the visitor. All
+visitors then share one limit for login attempts, and the audit log shows the proxy. List your
+proxies to change that:
 
 ```json
-{
-  "auth": {
-    "oauth2": {
-      "enabled": true,
-      "client_id": "your-client-id",
-      "client_secret": "your-client-secret",
-      "auth_url": "https://accounts.google.com/o/oauth2/auth",
-      "token_url": "https://oauth2.googleapis.com/token",
-      "redirect_url": "http://localhost:8080/oauth/callback",
-      "scopes": ["email", "profile"],
-      "user_info_url": "https://www.googleapis.com/oauth2/v3/userinfo",
-      "token_field": "password", // Field in MQTT CONNECT packet for the token
-      "username_field": "email" // Field in user info response to use as username
-    }
-  }
-}
+{ "trusted_proxies": ["127.0.0.1", "10.0.0.0/24"] }
 ```
 
-### Database Configuration
+The list is empty by default. It takes IP addresses and networks up to the size of a `/8`, no host
+names. The broker reads `X-Forwarded-For` only on connections from these addresses, for the API, the
+admin panel and MQTT over WebSocket. The proxy must append the visitor's address to that header or
+replace it. In nginx: `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, in HAProxy:
+`option forwardfor`. Do not list a proxy that only passes the TCP stream on: the visitor's own
+header would reach the broker.
 
-Configure PostgreSQL database connection:
+Every program that connects from a listed address can choose the address that the broker sees, so
+list your proxies only and not a whole network of clients.
 
-```json
-{
-  "database": {
-    "type": "postgres", // Database type (postgres only for now)
-    "host": "localhost", // Database host
-    "port": 5432, // Database port
-    "user": "postgres", // Database user
-    "password": "postgres", // Database password
-    "db_name": "gomqtt", // Database name
-    "ssl_mode": "disable", // SSL mode (disable, require, verify-ca, verify-full)
-    "max_connections": 10, // Maximum number of connections in the pool
-    "connection_lifetime": 3600, // Maximum lifetime of a connection in seconds
-    "connection_timeout": 30 // Connection timeout in seconds
-  }
-}
-```
+A proxy in front of plain MQTT (ports 1883 and 8883) has no such header. Its clients share
+`connect_limit`. Raise the limit there, or let the clients connect to the broker directly.
 
-### Redis Configuration
+## auth
 
-Configure Redis for lightweight storage:
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `jwt_secret` | none | see the environment variables |
+| `jwt_expires` | `24` | lifetime of an API token in hours |
+| `rbac.enabled` | `false` | give rights through roles too. When it is off, only the permissions of the user count |
+| `rbac.default_role` | `user` | role of a new user, must exist |
+| `rbac.predefined_roles_file` | `config/roles.json` | roles that the broker creates at start when they do not exist |
+| `oauth2.*` | off | see [OAuth2 authentication](auth/oauth2-authentication.md) |
 
-```json
-{
-  "redis": {
-    "enabled": false,
-    "host": "localhost",
-    "port": 6379,
-    "password": "",
-    "db": 0,
-    "key_prefix": "gomqtt:",
-    "pool_size": 10,
-    "min_idle_conns": 5,
-    "max_retries": 3
-  }
-}
-```
+A right has a `topic_pattern` and an `access_level`: `read` (subscribe), `write` (publish) or
+`readwrite`. `{username}` and `{client_id}` in a pattern stand for the connected client. An admin
+has all rights. A denied subscribe gets the return code `0x80`. A denied publish is acknowledged,
+dropped and logged, because MQTT 3.1.1 has no answer for it.
 
-### Message Storage
+## database and storage
 
-Configure persistent message storage:
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `database.host`, `port` | `localhost`, usual port of the database | |
+| `database.user`, `db_name` | `gomqtt`, `gomqtt` | |
+| `database.ssl_mode` | `prefer` | PostgreSQL only |
+| `storage.enabled` | `true` | |
+| `storage.type` | `postgres` | `postgres` or `mysql` |
+| `storage.message_retention` | `24` | hours to keep the message history, 0 = forever |
+| `storage.cleanup_interval` | `6` | hours between clean-ups |
+| `storage.batch_size` | `100` | messages per write, 1 to 1000 |
 
-```json
-{
-  "storage": {
-    "enabled": true,
-    "type": "postgres", // Storage type (postgres or redis)
-    "retained_messages": true, // Store retained messages
-    "message_history": true, // Store message history
-    "message_retention": 24, // Message retention period in hours
-    "cleanup_interval": 1, // Cleanup interval in hours
-    "batch_size": 100 // Batch size for database operations
-  }
-}
-```
+The broker creates and updates its tables at start. Their names begin with `gomqtt_`. When storage
+is on and the database does not answer, the broker does not start.
 
-### Clustering
+## plugins.webhook
 
-Configure multi-node clustering:
-
-```json
-{
-  "cluster": {
-    "enabled": true,
-    "node_id": "node1", // Unique identifier for this node
-    "node_host": "localhost", // Host address for cluster communication
-    "node_port": 7946, // Port for cluster communication
-    "gossip_port": 7947, // Port for gossip protocol
-    "seed_nodes": [
-      // List of existing nodes to join
-      "node2:7946",
-      "node3:7946"
-    ],
-    "sync_interval": 30, // Synchronization interval in seconds
-    "transport": "tcp", // Transport protocol (tcp, udp)
-    "log_level": "info" // Cluster-specific log level
-  }
-}
-```
-
-### API
-
-Configure the REST API:
-
-```json
-{
-  "api": {
-    "enabled": true,
-    "host": "0.0.0.0",
-    "port": 8080, // API port
-    "base_path": "/api", // API base path
-    "cors": {
-      "enabled": true,
-      "allowed_origins": ["*"],
-      "allowed_methods": ["GET", "POST", "PUT", "DELETE"],
-      "allowed_headers": ["Authorization", "Content-Type"],
-      "max_age": 86400 // CORS preflight max age in seconds
-    }
-  }
-}
-```
-
-### Plugins
-
-Configure the plugin system:
+Off by default. It sends published messages to the URLs that you list.
 
 ```json
 {
   "plugins": {
-    "enabled": true,
-    "directory": "./plugins", // Directory containing plugins
-    "autoload": [
-      // Plugins to load automatically
-      "webhook",
-      "auth_http"
-    ]
-  }
-}
-```
-
-### Rate Limiting
-
-Configure rate limiting to prevent abuse:
-
-```json
-{
-  "rate_limits": {
-    "enabled": true,
-    "connection_rate": 10, // Connections per second per IP
-    "publish_rate": 100, // Publish operations per second per client
-    "subscribe_rate": 20, // Subscribe operations per second per client
-    "byte_rate": 10240 // Bytes per second per client
-  }
-}
-```
-
-### Logging
-
-Configure logging behavior:
-
-```json
-{
-  "logging": {
-    "level": "info", // Log level (debug, info, warn, error)
-    "format": "json", // Log format (text, json)
-    "file": "/var/log/gomqtt.log" // Log file (empty for stdout)
-  }
-}
-```
-
-### Metrics
-
-Configure Prometheus metrics:
-
-```json
-{
-  "metrics": {
-    "enabled": true,
-    "host": "0.0.0.0",
-    "port": 9090, // Metrics port
-    "path": "/metrics", // Metrics endpoint path
-    "collection_interval": 15 // Collection interval in seconds
-  }
-}
-```
-
-## Environment Variables
-
-All configuration options can also be set using environment variables with the `GOMQTT_` prefix. For nested properties, use underscores:
-
-```bash
-# Basic configuration
-GOMQTT_MQTT_PORT=1883
-GOMQTT_MQTT_HOST=0.0.0.0
-GOMQTT_MQTT_MAX_CONNECTIONS=10000
-
-# TLS configuration
-GOMQTT_MQTT_TLS_ENABLED=true
-GOMQTT_MQTT_TLS_PORT=8883
-GOMQTT_MQTT_TLS_CERT_FILE=/path/to/cert.pem
-
-# Authentication
-GOMQTT_AUTH_ENABLED=true
-GOMQTT_AUTH_ANONYMOUS=false
-GOMQTT_AUTH_JWT_SECRET=your-secret-key
-```
-
-## Command-Line Flags
-
-Some core options can be specified directly as command-line flags:
-
-```bash
-# Start GoMQTT with a custom configuration file
-./gomqtt -config /path/to/config.json
-
-# Override specific settings
-./gomqtt -port 1883 -tls-port 8883 -ws-port 9001 -api-port 8080 -log-level debug
-```
-
-## Users and ACL Configuration
-
-### users.json
-
-For basic username/password authentication:
-
-```json
-{
-  "users": [
-    {
-      "username": "admin",
-      "password": "$2a$10$xyqCZ3DRDbfBUK1yKnlOl.mzOk27mPwTW9yQ9GK5y6yoLjJVWMNtK", // bcrypt hash for "admin_password"
-      "roles": ["admin"]
-    },
-    {
-      "username": "sensor",
-      "password": "$2a$10$TXY28f6S9Ot2JMGCj.GoT.hg.Rw5TgEp5Jm/6GcKEz0tLR9Xs.g3u", // bcrypt hash for "sensor_password"
-      "roles": ["device"]
-    }
-  ]
-}
-```
-
-### acl.json
-
-For access control to MQTT topics:
-
-```json
-{
-  "roles": {
-    "admin": {
-      "publish": ["#"],
-      "subscribe": ["#"]
-    },
-    "device": {
-      "publish": ["sensors/${username}/#", "devices/${username}/status"],
-      "subscribe": ["devices/${username}/control", "updates/#"]
+    "webhook": {
+      "enabled": true,
+      "timeout": 5,
+      "retry_count": 3,
+      "retry_interval": 10,
+      "endpoints": [
+        {
+          "enabled": true,
+          "url": "https://hooks.example.com/mqtt",
+          "topic_filter": "sensors/#",
+          "method": "POST"
+        }
+      ]
     }
   }
 }
 ```
+
+An endpoint can also have `headers` and `qos`. `max_concurrent` and `queue_size` limit the work in
+parallel. A full queue drops the delivery and logs it; it never slows the broker down.
+
+## logging
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `level` | `info` | `debug`, `info`, `warn` or `error` |
+| `format` | `text` | `text` or `json` |
+| `file` | empty | empty = standard error |
+
+## cluster
+
+Experimental and off by default. See [the cluster guide](cluster/cluster-setup.md).

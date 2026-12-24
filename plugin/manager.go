@@ -3,8 +3,8 @@ package plugin
 import (
 	"encoding/json"
 	"fmt"
-	"io/ioutil"
 	"log"
+	"os"
 	"path/filepath"
 	"plugin"
 	"strings"
@@ -37,7 +37,7 @@ func NewPluginManager(registry *PluginRegistry, config PluginConfig) *PluginMana
 
 // LoadPluginConfig loads plugin specific configuration
 func (m *PluginManager) LoadPluginConfig(configFile string) error {
-	data, err := ioutil.ReadFile(configFile)
+	data, err := os.ReadFile(configFile)
 	if err != nil {
 		return fmt.Errorf("failed to read config file: %w", err)
 	}

@@ -2,6 +2,9 @@
 
 This package provides the core functionality for the GoMQTT plugin system.
 
+> The broker connects only the webhook plugin. It does not use the `PluginManager`, so it loads no
+> other plugin and no `.so` file.
+
 ## Components
 
 ### Plugin
@@ -25,7 +28,8 @@ The `PluginRegistry` manages a collection of plugins:
 ```go
 type PluginRegistry struct {
 	plugins map[string]*Plugin
-	mutex   sync.RWMutex
+	order   []string     // names in registration order
+	mutex   sync.RWMutex // protects plugins and order
 }
 ```
 
@@ -154,7 +158,7 @@ Standard events available in the plugin system:
 - `EventClientConnect`: Client connects to broker
 - `EventClientDisconnect`: Client disconnects from broker
 - `EventMessagePublish`: Message is published
-- `EventMessageReceive`: Message is delivered to client
+- `EventMessageReceive`: Message is delivered to client (the broker does not trigger it yet)
 - `EventSubscribe`: Client subscribes to topic
 - `EventUnsubscribe`: Client unsubscribes from topic
 
@@ -167,7 +171,7 @@ Standard events available in the plugin system:
 
 ## Integration with MQTT Broker
 
-To integrate plugins with the MQTT broker, the broker needs to trigger events at appropriate points in the message flow. For example:
+The broker triggers the events itself. A connect, publish or subscribe is refused when a handler returns an error. The events look like this:
 
 ```go
 // When a client connects

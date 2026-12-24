@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"os"
 	"sync"
 	"time"
 
@@ -157,11 +156,6 @@ func (c *Cluster) Start() error {
 	c.memberlist = ml
 
 	// Add ourselves to the node list
-	hostname, _ := os.Hostname()
-	if hostname == "" {
-		hostname = "unknown"
-	}
-
 	c.nodesMutex.Lock()
 	c.nodes[c.NodeID] = &ClusterNode{
 		ID:           c.NodeID,

@@ -2,529 +2,394 @@ package storage
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/pashagolub/pgxmock/v2"
+	"github.com/mstgnz/gomqtt/auth"
 )
 
-// TestPostgresStorage is a wrapper for testing PostgresStorage with a mock
-type TestPostgresStorage struct {
-	PostgresStorage
-	mock pgxmock.PgxPoolIface
+// The tests write to and empty these databases. Use throwaway containers.
+var backends = []struct {
+	name, env string
+	open      func(context.Context, string) (*Store, error)
+}{
+	{"postgres", "GOMQTT_TEST_POSTGRES", OpenPostgres},
+	{"mysql", "GOMQTT_TEST_MYSQL", OpenMySQL},
 }
 
-// TestNewPostgresStorage tests the creation of a new PostgreSQL storage instance
-func TestNewPostgresStorage(t *testing.T) {
-	t.Run("Invalid connection string", func(t *testing.T) {
-		// Invalid connection string should return an error
-		storage, err := NewPostgresStorage("invalid-connection-string")
-		if err == nil {
-			t.Error("Expected error with invalid connection string")
-		}
-		if storage != nil {
-			t.Error("Expected nil storage with invalid connection string")
-		}
-	})
+var tables = []string{
+	"gomqtt_audit_logs", "gomqtt_clients", "gomqtt_retained", "gomqtt_messages", "gomqtt_api_keys",
+	"gomqtt_user_roles", "gomqtt_role_permissions", "gomqtt_roles", "gomqtt_permissions", "gomqtt_users",
 }
 
-// TestPostgresStorageMethods tests PostgreSQL storage methods using a mock
-func TestPostgresStorageMethods(t *testing.T) {
-	// Setup mock
-	mock, err := pgxmock.NewPool()
-	if err != nil {
-		t.Fatalf("Failed to create mock: %v", err)
-	}
-	defer mock.Close()
-
-	// Create storage with mocked connection
-	storage := &TestPostgresStorage{
-		PostgresStorage: PostgresStorage{}, // Empty struct, we'll bypass the pool
-		mock:            mock,
-	}
-
-	t.Run("StoreMessage", func(t *testing.T) {
-		// Setup mock expectations
-		mock.ExpectExec(`INSERT INTO messages`).
-			WithArgs("test/topic", []byte("test-payload"), byte(1), true, "client-123", pgxmock.AnyArg(), pgxmock.AnyArg()).
-			WillReturnResult(pgxmock.NewResult("INSERT", 1))
-
-		// Call the method
-		msg := &Message{
-			Topic:    "test/topic",
-			Payload:  []byte("test-payload"),
-			QoS:      1,
-			Retained: true,
-			ClientID: "client-123",
-		}
-
-		err := storage.StoreMessage(msg, 1*time.Hour)
-		if err != nil {
-			t.Errorf("StoreMessage error: %v", err)
-		}
-
-		// Make sure expectations were met
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Errorf("Unfulfilled expectations: %v", err)
-		}
-	})
-
-	t.Run("BatchStoreMessages", func(t *testing.T) {
-		// Setup mock expectations for begin transaction
-		mock.ExpectBegin()
-
-		// Setup mock expectations for copy
-		mock.ExpectCopyFrom(
-			pgx.Identifier{"messages"},
-			[]string{"topic", "payload", "qos", "retained", "client_id", "timestamp", "expires_at"},
-		).WillReturnResult(3) // 3 rows copied
-
-		// Setup mock expectations for commit
-		mock.ExpectCommit()
-
-		// Call the method
-		messages := []*Message{
-			{
-				Topic:    "test/topic1",
-				Payload:  []byte("payload1"),
-				QoS:      0,
-				Retained: false,
-				ClientID: "client1",
-			},
-			{
-				Topic:    "test/topic2",
-				Payload:  []byte("payload2"),
-				QoS:      1,
-				Retained: true,
-				ClientID: "client2",
-			},
-			{
-				Topic:    "test/topic3",
-				Payload:  []byte("payload3"),
-				QoS:      2,
-				Retained: false,
-				ClientID: "client3",
-			},
-		}
-
-		err := storage.BatchStoreMessages(messages, 1*time.Hour)
-		if err != nil {
-			t.Errorf("BatchStoreMessages error: %v", err)
-		}
-
-		// Make sure expectations were met
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Errorf("Unfulfilled expectations: %v", err)
-		}
-	})
-
-	t.Run("GetMessages", func(t *testing.T) {
-		// Setup mock expectations for count query
-		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM messages`).
-			WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(10))
-
-		// Setup mock expectations for data query
-		mock.ExpectQuery(`SELECT id, topic, payload, qos, retained, client_id, timestamp FROM messages`).
-			WillReturnRows(pgxmock.NewRows([]string{"id", "topic", "payload", "qos", "retained", "client_id", "timestamp"}).
-				AddRow(1, "test/topic1", []byte("payload1"), 0, false, "client1", time.Now()).
-				AddRow(2, "test/topic2", []byte("payload2"), 1, true, "client2", time.Now()))
-
-		// Call the method
-		query := MessageQuery{
-			Topic:    "test/topic",
-			Limit:    10,
-			Offset:   0,
-			ClientID: "client",
-		}
-
-		result, err := storage.GetMessages(query)
-		if err != nil {
-			t.Errorf("GetMessages error: %v", err)
-		}
-
-		// Verify result
-		if result == nil {
-			t.Fatal("Expected result, got nil")
-		}
-		if result.TotalCount != 10 {
-			t.Errorf("Expected total count 10, got %d", result.TotalCount)
-		}
-		if len(result.Messages) != 2 {
-			t.Errorf("Expected 2 messages, got %d", len(result.Messages))
-		}
-		if result.HasMore != true {
-			t.Error("Expected HasMore to be true")
-		}
-
-		// Make sure expectations were met
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Errorf("Unfulfilled expectations: %v", err)
-		}
-	})
-
-	t.Run("CleanupExpiredMessages", func(t *testing.T) {
-		// Setup mock expectations
-		mock.ExpectExec(`DELETE FROM messages WHERE expires_at < .+`).
-			WillReturnResult(pgxmock.NewResult("DELETE", 5))
-
-		// Call the method
-		count, err := storage.CleanupExpiredMessages()
-		if err != nil {
-			t.Errorf("CleanupExpiredMessages error: %v", err)
-		}
-
-		// Verify result
-		if count != 5 {
-			t.Errorf("Expected deleted count 5, got %d", count)
-		}
-
-		// Make sure expectations were met
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Errorf("Unfulfilled expectations: %v", err)
-		}
-	})
-
-	t.Run("GetClientInfo", func(t *testing.T) {
-		// Setup mock expectations
-		mock.ExpectQuery(`SELECT client_id, username, last_seen, connected, connect_time FROM clients`).
-			WithArgs("client-123").
-			WillReturnRows(pgxmock.NewRows([]string{"client_id", "username", "last_seen", "connected", "connect_time"}).
-				AddRow("client-123", "user123", time.Now(), true, time.Now()))
-
-		// Call the method
-		client, err := storage.GetClientInfo("client-123")
-		if err != nil {
-			t.Errorf("GetClientInfo error: %v", err)
-		}
-
-		// Verify result
-		if client == nil {
-			t.Fatal("Expected client, got nil")
-		}
-		if client.ClientID != "client-123" {
-			t.Errorf("Expected client ID 'client-123', got '%s'", client.ClientID)
-		}
-		if client.Username != "user123" {
-			t.Errorf("Expected username 'user123', got '%s'", client.Username)
-		}
-		if !client.Connected {
-			t.Error("Expected client to be connected")
-		}
-
-		// Make sure expectations were met
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Errorf("Unfulfilled expectations: %v", err)
-		}
-	})
-
-	t.Run("UpdateClientConnection", func(t *testing.T) {
-		// Setup mock expectations for existing client (update)
-		mock.ExpectExec(`UPDATE clients SET`).
-			WithArgs("user123", true, pgxmock.AnyArg(), "client-123").
-			WillReturnResult(pgxmock.NewResult("UPDATE", 1))
-
-		// Call the method for existing client
-		err := storage.UpdateClientConnection("client-123", "user123", true)
-		if err != nil {
-			t.Errorf("UpdateClientConnection error: %v", err)
-		}
-
-		// Setup mock expectations for new client (insert)
-		mock.ExpectExec(`UPDATE clients SET`).
-			WithArgs("new-user", false, pgxmock.AnyArg(), "new-client").
-			WillReturnResult(pgxmock.NewResult("UPDATE", 0))
-
-		mock.ExpectExec(`INSERT INTO clients`).
-			WithArgs("new-client", "new-user", pgxmock.AnyArg(), false, pgxmock.AnyArg()).
-			WillReturnResult(pgxmock.NewResult("INSERT", 1))
-
-		// Call the method for new client
-		err = storage.UpdateClientConnection("new-client", "new-user", false)
-		if err != nil {
-			t.Errorf("UpdateClientConnection error for new client: %v", err)
-		}
-
-		// Make sure expectations were met
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Errorf("Unfulfilled expectations: %v", err)
-		}
-	})
-
-	t.Run("GetAllPermissions", func(t *testing.T) {
-		// Setup mock expectations
-		mock.ExpectQuery(`SELECT username, topic_pattern, access_level FROM permissions`).
-			WillReturnRows(pgxmock.NewRows([]string{"username", "topic_pattern", "access_level"}).
-				AddRow("user1", "topic/#", "read-write").
-				AddRow("user2", "sensors/+", "read-only"))
-
-		// Call the method
-		permissions, err := storage.GetAllPermissions()
-		if err != nil {
-			t.Errorf("GetAllPermissions error: %v", err)
-		}
-
-		// Verify result
-		if len(permissions) != 2 {
-			t.Errorf("Expected 2 permissions, got %d", len(permissions))
-		}
-		if permissions[0].Username != "user1" {
-			t.Errorf("Expected username 'user1', got '%s'", permissions[0].Username)
-		}
-		if permissions[0].TopicPattern != "topic/#" {
-			t.Errorf("Expected topic pattern 'topic/#', got '%s'", permissions[0].TopicPattern)
-		}
-		if permissions[0].AccessLevel != "read-write" {
-			t.Errorf("Expected access level 'read-write', got '%s'", permissions[0].AccessLevel)
-		}
-
-		// Make sure expectations were met
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Errorf("Unfulfilled expectations: %v", err)
-		}
-	})
-
-	t.Run("StorePermission", func(t *testing.T) {
-		// Setup mock expectations
-		mock.ExpectExec(`INSERT INTO permissions`).
-			WithArgs("user1", "test/topic", 1, pgxmock.AnyArg()).
-			WillReturnResult(pgxmock.NewResult("INSERT", 1))
-
-		// Call the method
-		err := storage.StorePermission("user1", "test/topic", 1)
-		if err != nil {
-			t.Errorf("StorePermission error: %v", err)
-		}
-
-		// Make sure expectations were met
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Errorf("Unfulfilled expectations: %v", err)
-		}
-	})
-
-	t.Run("DeletePermission", func(t *testing.T) {
-		// Setup mock expectations
-		mock.ExpectExec(`DELETE FROM permissions`).
-			WithArgs("user1", "test/topic").
-			WillReturnResult(pgxmock.NewResult("DELETE", 1))
-
-		// Call the method
-		err := storage.DeletePermission("user1", "test/topic")
-		if err != nil {
-			t.Errorf("DeletePermission error: %v", err)
-		}
-
-		// Make sure expectations were met
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Errorf("Unfulfilled expectations: %v", err)
-		}
-	})
-}
-
-// Override methods to use mock
-func (s *TestPostgresStorage) StoreMessage(msg *Message, retention time.Duration) error {
-	var expiresAt *time.Time
-
-	// If retention is specified, calculate expiration time
-	if retention > 0 {
-		expTime := time.Now().Add(retention)
-		expiresAt = &expTime
-	}
-
-	_, err := s.mock.Exec(context.Background(), `
-		INSERT INTO messages (topic, payload, qos, retained, client_id, timestamp, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-	`, msg.Topic, msg.Payload, msg.QoS, msg.Retained, msg.ClientID, time.Now(), expiresAt)
-
-	return err
-}
-
-func (s *TestPostgresStorage) BatchStoreMessages(messages []*Message, retention time.Duration) error {
-	if len(messages) == 0 {
-		return nil
-	}
-
-	ctx := context.Background()
-	tx, err := s.mock.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to begin transaction: %w", err)
-	}
-	defer tx.Rollback(ctx)
-
-	copyCount, err := tx.CopyFrom(
-		ctx,
-		pgx.Identifier{"messages"},
-		[]string{"topic", "payload", "qos", "retained", "client_id", "timestamp", "expires_at"},
-		pgx.CopyFromSlice(len(messages), func(i int) ([]any, error) {
-			var expiresAt *time.Time
-			if retention > 0 {
-				expTime := time.Now().Add(retention)
-				expiresAt = &expTime
+// onEachBackend runs the same test on both databases, on empty tables.
+func onEachBackend(t *testing.T, test func(t *testing.T, s *Store)) {
+	for _, backend := range backends {
+		t.Run(backend.name, func(t *testing.T) {
+			dsn := os.Getenv(backend.env)
+			if dsn == "" {
+				t.Skipf("%s is not set", backend.env)
 			}
-
-			return []any{
-				messages[i].Topic,
-				messages[i].Payload,
-				messages[i].QoS,
-				messages[i].Retained,
-				messages[i].ClientID,
-				time.Now(),
-				expiresAt,
-			}, nil
-		}),
-	)
-
-	if err != nil {
-		return fmt.Errorf("failed to copy messages: %w", err)
+			s, err := backend.open(t.Context(), dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			for _, table := range tables {
+				if _, err := s.db.ExecContext(t.Context(), "DELETE FROM "+table); err != nil {
+					t.Fatal(err)
+				}
+			}
+			test(t, s)
+		})
 	}
-
-	if copyCount != int64(len(messages)) {
-		return fmt.Errorf("unexpected copy count: %d vs %d", copyCount, len(messages))
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("failed to commit transaction: %w", err)
-	}
-
-	return nil
 }
 
-func (s *TestPostgresStorage) GetMessages(query MessageQuery) (*MessagesPage, error) {
-	var totalCount int
-
-	// Get the total count using the expectation
-	err := s.mock.QueryRow(context.Background(), `SELECT COUNT(*) FROM messages`).Scan(&totalCount)
+func must(t *testing.T, err error) {
+	t.Helper()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get message count: %w", err)
+		t.Fatal(err)
 	}
+}
 
-	// Get the messages using the expectation
-	rows, err := s.mock.Query(context.Background(), `SELECT id, topic, payload, qos, retained, client_id, timestamp FROM messages`)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query messages: %w", err)
+func wantErr(t *testing.T, what string, got, want error) {
+	t.Helper()
+	if !errors.Is(got, want) {
+		t.Errorf("%s: err = %v, want %v", what, got, want)
 	}
-	defer rows.Close()
+}
 
-	var messages []Message
-	for rows.Next() {
-		var msg Message
-		var id int  // Temporary variable to hold the ID as int
-		var qos int // Temporary variable to hold the QoS as int
-		err := rows.Scan(
-			&id,
-			&msg.Topic,
-			&msg.Payload,
-			&qos,
-			&msg.Retained,
-			&msg.ClientID,
-			&msg.Timestamp,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("failed to scan message row: %w", err)
+func now() time.Time { return time.Now().UTC().Truncate(time.Microsecond) }
+
+func TestMigrateFromTwoBrokersAtOnce(t *testing.T) {
+	onEachBackend(t, func(t *testing.T, s *Store) {
+		for _, table := range append(tables, "gomqtt_schema_migrations") {
+			_, err := s.db.ExecContext(t.Context(), "DROP TABLE "+table)
+			must(t, err)
 		}
-		msg.ID = int64(id)  // Convert to int64
-		msg.QoS = byte(qos) // Convert to byte
-		messages = append(messages, msg)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("error iterating message rows: %w", err)
-	}
-
-	return &MessagesPage{
-		Messages:   messages,
-		TotalCount: totalCount,
-		HasMore:    totalCount > query.Offset+len(messages),
-		NextOffset: query.Offset + len(messages),
-	}, nil
-}
-
-func (s *TestPostgresStorage) CleanupExpiredMessages() (int, error) {
-	// Match the exact query pattern from the test
-	result, err := s.mock.Exec(context.Background(), `DELETE FROM messages WHERE expires_at < NOW()`)
-	if err != nil {
-		return 0, fmt.Errorf("failed to cleanup expired messages: %w", err)
-	}
-
-	rows := result.RowsAffected()
-	return int(rows), nil
-}
-
-func (s *TestPostgresStorage) GetClientInfo(clientID string) (*ClientInfo, error) {
-	rows := s.mock.QueryRow(context.Background(), `SELECT client_id, username, last_seen, connected, connect_time FROM clients WHERE client_id = $1`, clientID)
-
-	var client ClientInfo
-	var lastSeen time.Time
-	var connectTime time.Time
-
-	err := rows.Scan(&client.ClientID, &client.Username, &lastSeen, &client.Connected, &connectTime)
-	if err != nil {
-		if err == pgx.ErrNoRows {
-			return nil, nil
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				if err := s.migrate(t.Context()); err != nil {
+					t.Error(err)
+				}
+			})
 		}
-		return nil, err
-	}
+		wg.Wait()
 
-	client.LastSeen = lastSeen
-	client.ConnectTime = connectTime
-
-	return &client, nil
+		_, err := s.exec(t.Context(), s.db, "INSERT INTO gomqtt_schema_migrations (version, applied_at) VALUES (?, ?)", "29990101_01_future", now())
+		must(t, err)
+		wantErr(t, "newer schema", s.migrate(t.Context()), ErrNewerSchema)
+		_, err = s.exec(t.Context(), s.db, "DELETE FROM gomqtt_schema_migrations WHERE version = ?", "29990101_01_future")
+		must(t, err)
+	})
 }
 
-func (s *TestPostgresStorage) UpdateClientConnection(clientID, username string, connected bool) error {
-	if clientID == "client-123" {
-		// For existing client (update)
-		_, err := s.mock.Exec(context.Background(), `UPDATE clients SET`, username, connected, pgxmock.AnyArg(), clientID)
-		return err
-	} else if clientID == "new-client" {
-		// First try update
-		_, err := s.mock.Exec(context.Background(), `UPDATE clients SET`, username, connected, pgxmock.AnyArg(), clientID)
-		if err != nil {
-			return err
+func TestMessages(t *testing.T) {
+	onEachBackend(t, func(t *testing.T, s *Store) {
+		ctx, start := t.Context(), now()
+		topics := []string{"a", "a/b", "a/b/c", "A/b", "a/b ", "ab", "a.b/x", "$SYS/x", "a/çay", strings.Repeat("long/", 1000)}
+		var messages []Message
+		for i, name := range topics {
+			messages = append(messages, Message{Topic: name, Payload: []byte{0, 0xff, byte(i)}, QoS: byte(i % 3), ClientID: "c1", Timestamp: start.Add(time.Duration(i) * time.Second)})
+		}
+		messages[0].Payload, messages[0].Retained, messages[0].ClientID = nil, true, "c2"
+		messages[1].ExpiresAt = start.Add(-time.Hour)
+		must(t, s.StoreMessages(ctx, messages))
+		must(t, s.StoreMessages(ctx, nil))
+
+		for filter, want := range map[string]int{
+			"": 10, "a": 1, "a/b": 1, "a/+": 3, "a/#": 5, "+/b": 2, "#": 9, "+": 2, "$SYS/#": 1, "a.b/#": 1, "$share/g/a/b": 1, messages[9].Topic: 1,
+		} {
+			page, err := s.GetMessages(ctx, MessageQuery{Topic: filter})
+			if err != nil || len(page.Messages) != want || page.TotalCount != want {
+				t.Errorf("filter %.20q: %d of %d messages, err %v, want %d", filter, len(page.Messages), page.TotalCount, err, want)
+			}
+		}
+		if _, err := s.GetMessages(ctx, MessageQuery{Topic: "a/#/b"}); err == nil {
+			t.Error("invalid filter accepted")
 		}
 
-		// Then do insert for new client
-		_, err = s.mock.Exec(context.Background(), `INSERT INTO clients`, clientID, username, pgxmock.AnyArg(), connected, pgxmock.AnyArg())
-		return err
-	}
-
-	return nil
-}
-
-func (s *TestPostgresStorage) GetAllPermissions() ([]Permission, error) {
-	rows, err := s.mock.Query(context.Background(), `SELECT username, topic_pattern, access_level FROM permissions`)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query permissions: %w", err)
-	}
-	defer rows.Close()
-
-	var permissions []Permission
-	for rows.Next() {
-		var perm Permission
-		var accessLevel string
-		err := rows.Scan(&perm.Username, &perm.TopicPattern, &accessLevel)
-		if err != nil {
-			return nil, err
+		page, err := s.GetMessages(ctx, MessageQuery{ClientID: "c2"})
+		must(t, err)
+		if m := page.Messages[0]; m.Topic != "a" || len(m.Payload) != 0 || !m.Retained || !m.Timestamp.Equal(start) || !m.ExpiresAt.IsZero() {
+			t.Errorf("message = %+v", m)
+		}
+		page, err = s.GetMessages(ctx, MessageQuery{FromTimestamp: start.Add(2 * time.Second), ToTimestamp: start.Add(4 * time.Second), Limit: 2})
+		must(t, err)
+		if page.TotalCount != 3 || len(page.Messages) != 2 || !page.HasMore || page.NextOffset != 2 || page.Messages[0].Topic != "a/b " {
+			t.Errorf("page = %+v", page)
+		}
+		page, err = s.GetMessages(ctx, MessageQuery{FromTimestamp: start.Add(2 * time.Second), ToTimestamp: start.Add(4 * time.Second), Limit: 2, Offset: 2})
+		must(t, err)
+		if len(page.Messages) != 1 || page.HasMore {
+			t.Errorf("last page = %+v", page)
 		}
 
-		perm.AccessLevel = accessLevel
-		permissions = append(permissions, perm)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("error iterating permission rows: %w", err)
-	}
-
-	return permissions, nil
+		n, err := s.DeleteExpiredMessages(ctx, start)
+		if err != nil || n != 1 {
+			t.Errorf("expired = %d, %v", n, err)
+		}
+	})
 }
 
-func (s *TestPostgresStorage) StorePermission(username, topicPattern string, accessLevel int) error {
-	_, err := s.mock.Exec(context.Background(), `INSERT INTO permissions`, username, topicPattern, accessLevel, pgxmock.AnyArg())
-	return err
+func TestLargeBatchAndPageLimit(t *testing.T) {
+	onEachBackend(t, func(t *testing.T, s *Store) {
+		messages := make([]Message, 2*insertChunk+1)
+		for i := range messages {
+			messages[i] = Message{Topic: "t", Timestamp: now()}
+		}
+		must(t, s.StoreMessages(t.Context(), messages))
+		page, err := s.GetMessages(t.Context(), MessageQuery{Limit: 1_000_000})
+		must(t, err)
+		if page.TotalCount != len(messages) || len(page.Messages) != MaxPageSize {
+			t.Errorf("total %d, page %d", page.TotalCount, len(page.Messages))
+		}
+		messages[insertChunk].QoS = 9
+		if s.StoreMessages(t.Context(), messages) == nil {
+			t.Error("QoS 9 accepted")
+		}
+		page, err = s.GetMessages(t.Context(), MessageQuery{})
+		must(t, err)
+		if page.TotalCount != len(messages) {
+			t.Errorf("a failed batch left %d rows", page.TotalCount-len(messages))
+		}
+	})
 }
 
-func (s *TestPostgresStorage) DeletePermission(username, topicPattern string) error {
-	_, err := s.mock.Exec(context.Background(), `DELETE FROM permissions`, username, topicPattern)
-	return err
+func TestRetained(t *testing.T) {
+	onEachBackend(t, func(t *testing.T, s *Store) {
+		ctx := t.Context()
+		long := strings.Repeat("x", 60_000)
+		for _, m := range []Message{
+			{Topic: "a/b", Payload: []byte("old"), Timestamp: now()},
+			{Topic: "a/b", Payload: []byte("new"), QoS: 1, ClientID: "c", Timestamp: now()},
+			{Topic: "A/b", Payload: []byte("other case"), Timestamp: now()},
+			{Topic: long, Payload: []byte("long"), Timestamp: now()},
+		} {
+			must(t, s.SaveRetained(ctx, m))
+		}
+		must(t, s.DeleteRetained(ctx, "A/b"))
+		must(t, s.DeleteRetained(ctx, "missing"))
+		messages, err := s.ListRetained(ctx)
+		must(t, err)
+		got := map[string]Message{}
+		for _, m := range messages {
+			got[m.Topic] = m
+		}
+		if len(got) != 2 || string(got["a/b"].Payload) != "new" || got["a/b"].QoS != 1 || !got["a/b"].Retained || string(got[long].Payload) != "long" {
+			t.Errorf("retained: %d messages, a/b = %+v", len(got), got["a/b"])
+		}
+	})
+}
+
+func TestClients(t *testing.T) {
+	onEachBackend(t, func(t *testing.T, s *Store) {
+		ctx, at := t.Context(), now()
+		_, err := s.GetClientInfo(ctx, "c")
+		wantErr(t, "unknown client", err, ErrNotFound)
+		want := ClientInfo{ClientID: "c", Username: "ann", Connected: true, ConnectTime: at, LastSeen: at}
+		must(t, s.SaveClient(ctx, ClientInfo{ClientID: "c", ConnectTime: at, LastSeen: at}))
+		must(t, s.SaveClient(ctx, want))
+		got, err := s.GetClientInfo(ctx, "c")
+		must(t, err)
+		if got.Username != "ann" || !got.Connected || !got.ConnectTime.Equal(at) {
+			t.Errorf("client = %+v", got)
+		}
+		must(t, s.DisconnectAllClients(ctx))
+		if got, err := s.GetClientInfo(ctx, "c"); err != nil || got.Connected {
+			t.Errorf("after restart: %+v, %v", got, err)
+		}
+	})
+}
+
+func TestAuditLogs(t *testing.T) {
+	onEachBackend(t, func(t *testing.T, s *Store) {
+		ctx, at := t.Context(), now()
+		for i := range 5 {
+			must(t, s.LogAction(ctx, AuditLog{
+				ActionType: []string{"create", "delete"}[i%2], Username: "ann", EntityType: "user", EntityID: fmt.Sprint(i),
+				Details: json.RawMessage(fmt.Sprintf(`{"n": %d}`, i)), IPAddress: "::1", Timestamp: at.Add(time.Duration(i) * time.Second),
+			}))
+		}
+		must(t, s.LogAction(ctx, AuditLog{ActionType: "login", Timestamp: at}))
+
+		page, err := s.GetAuditLogs(ctx, AuditLogQuery{ActionType: "create", Username: "ann", EntityType: "user", FromTimestamp: at.Add(time.Second), ToTimestamp: at.Add(time.Minute), Limit: 1})
+		must(t, err)
+		if page.TotalCount != 2 || !page.HasMore || page.Logs[0].EntityID != "4" || !strings.Contains(string(page.Logs[0].Details), "4") {
+			t.Errorf("page = %+v", page)
+		}
+		page, err = s.GetAuditLogs(ctx, AuditLogQuery{EntityID: "2"})
+		must(t, err)
+		if page.TotalCount != 1 {
+			t.Errorf("by entity: %d", page.TotalCount)
+		}
+		page, err = s.GetAuditLogs(ctx, AuditLogQuery{ActionType: "login"})
+		must(t, err)
+		if string(page.Logs[0].Details) != "{}" {
+			t.Errorf("empty details = %q", page.Logs[0].Details)
+		}
+	})
+}
+
+// Such text can never be stored, so a search for it finds nothing. It is not a database error.
+func TestSearchForImpossibleText(t *testing.T) {
+	onEachBackend(t, func(t *testing.T, s *Store) {
+		ctx := t.Context()
+		must(t, s.StoreMessages(ctx, []Message{{Topic: "a", ClientID: "c", Timestamp: now()}}))
+		must(t, s.LogAction(ctx, AuditLog{ActionType: "login", Timestamp: now()}))
+		for _, bad := range []string{"\x00", "\xff"} {
+			messages, err := s.GetMessages(ctx, MessageQuery{ClientID: bad})
+			if err != nil || messages.TotalCount != 0 {
+				t.Errorf("messages of client %q: %d, %v", bad, messages.TotalCount, err)
+			}
+			for _, q := range []AuditLogQuery{{ActionType: bad}, {Username: bad}, {EntityType: bad}, {EntityID: bad}} {
+				if page, err := s.GetAuditLogs(ctx, q); err != nil || page.TotalCount != 0 {
+					t.Errorf("audit %+v: %d, %v", q, page.TotalCount, err)
+				}
+			}
+			_, err = s.GetClientInfo(ctx, bad)
+			wantErr(t, "client", err, ErrNotFound)
+		}
+	})
+}
+
+func TestUsersRolesAndKeys(t *testing.T) {
+	onEachBackend(t, func(t *testing.T, s *Store) {
+		ctx, at := t.Context(), now()
+		_, err := s.GetUser(ctx, "ann")
+		wantErr(t, "unknown user", err, auth.ErrUserNotFound)
+		must(t, s.SaveRole(ctx, auth.Role{Name: "op", Description: "old", CreatedAt: at, UpdatedAt: at, Permissions: []auth.Permission{{TopicPattern: "x", AccessLevel: auth.Read}}}))
+		ann := auth.User{Username: "ann", PasswordHash: "hash", TokenEpoch: "e1", IsAdmin: true, CreatedAt: at, Roles: []string{"op"}}
+		must(t, s.CreateUser(ctx, ann))
+		wantErr(t, "same name", s.CreateUser(ctx, ann), auth.ErrUserExists)
+		must(t, s.CreateUser(ctx, auth.User{Username: "Ann", TokenEpoch: "e2", CreatedAt: at}))
+		wantErr(t, "unknown role", s.CreateUser(ctx, auth.User{Username: "bob", TokenEpoch: "e", CreatedAt: at, Roles: []string{"none"}}), auth.ErrRoleNotFound)
+		_, err = s.GetUser(ctx, "bob")
+		wantErr(t, "half created user", err, auth.ErrUserNotFound)
+
+		must(t, s.SavePermission(ctx, "ann", auth.Permission{TopicPattern: "a/#", AccessLevel: auth.Read}))
+		must(t, s.SavePermission(ctx, "ann", auth.Permission{TopicPattern: "a/#", AccessLevel: auth.ReadWrite}))
+		wantErr(t, "permission of nobody", s.SavePermission(ctx, "bob", auth.Permission{TopicPattern: "a", AccessLevel: auth.Read}), auth.ErrUserNotFound)
+		if s.SavePermission(ctx, "ann", auth.Permission{TopicPattern: "a", AccessLevel: "2"}) == nil {
+			t.Error("the database accepted level 2")
+		}
+		must(t, s.AssignRole(ctx, "ann", "op")) // again
+		must(t, s.UpdatePassword(ctx, auth.User{Username: "ann", PasswordHash: "h2", TokenEpoch: "e3"}))
+		must(t, s.RecordLogin(ctx, auth.User{Username: "ann", LastLogin: at}))
+		must(t, s.RecordLogin(ctx, auth.User{Username: "ann", LastLogin: at})) // same value is still a hit
+		must(t, s.CreateAPIKey(ctx, auth.APIKey{ID: "k", Hash: "h", Username: "ann", CreatedAt: at, ExpiresAt: at}))
+		wantErr(t, "key of nobody", s.CreateAPIKey(ctx, auth.APIKey{ID: "k2", Hash: "h2", Username: "bob", CreatedAt: at}), auth.ErrUserNotFound)
+
+		got, err := s.GetUser(ctx, "ann")
+		must(t, err)
+		if got.PasswordHash != "h2" || got.TokenEpoch != "e3" || !got.IsAdmin || !got.LastLogin.Equal(at) || !got.CreatedAt.Equal(at) ||
+			len(got.Roles) != 1 || len(got.Permissions) != 1 || got.Permissions[0].AccessLevel != auth.ReadWrite {
+			t.Errorf("user = %+v", got)
+		}
+		users, err := s.ListUsers(ctx)
+		must(t, err)
+		if len(users) != 2 || users[0].Username != "Ann" || users[0].PasswordHash != "" || len(users[0].Permissions) != 0 || len(users[1].Permissions) != 1 {
+			t.Errorf("users = %+v", users)
+		}
+		keys, err := s.ListAPIKeys(ctx)
+		must(t, err)
+		if len(keys) != 1 || keys[0].Hash != "h" || !keys[0].ExpiresAt.Equal(at) {
+			t.Errorf("keys = %+v", keys)
+		}
+
+		must(t, s.SaveRole(ctx, auth.Role{Name: "op", Description: "new", CreatedAt: at, UpdatedAt: at, Permissions: []auth.Permission{{TopicPattern: "y", AccessLevel: auth.Write}}}))
+		twice := auth.Role{Name: "op", CreatedAt: at, UpdatedAt: at, Permissions: []auth.Permission{{TopicPattern: "z", AccessLevel: auth.Read}, {TopicPattern: "z", AccessLevel: auth.Write}}}
+		wantErr(t, "same pattern twice", s.SaveRole(ctx, twice), auth.ErrInvalidInput)
+		roles, err := s.ListRoles(ctx)
+		must(t, err)
+		if len(roles) != 1 || roles[0].Description != "new" || len(roles[0].Permissions) != 1 || roles[0].Permissions[0].TopicPattern != "y" {
+			t.Errorf("roles = %+v", roles)
+		}
+
+		must(t, s.UnassignRole(ctx, "ann", "op"))
+		wantErr(t, "unassign again", s.UnassignRole(ctx, "ann", "op"), auth.ErrRoleNotFound)
+		must(t, s.DeletePermission(ctx, "ann", "a/#"))
+		wantErr(t, "delete permission again", s.DeletePermission(ctx, "ann", "a/#"), auth.ErrPermissionNotFound)
+		must(t, s.AssignRole(ctx, "ann", "op"))
+		must(t, s.DeleteRole(ctx, "op"))
+		wantErr(t, "delete role again", s.DeleteRole(ctx, "op"), auth.ErrRoleNotFound)
+		must(t, s.SavePermission(ctx, "ann", auth.Permission{TopicPattern: "a", AccessLevel: auth.Read}))
+		must(t, s.DeleteUser(ctx, "ann"))
+		wantErr(t, "delete user again", s.DeleteUser(ctx, "ann"), auth.ErrUserNotFound)
+		wantErr(t, "key went with the user", s.DeleteAPIKey(ctx, "k"), auth.ErrInvalidAPIKey)
+		wantErr(t, "password of nobody", s.UpdatePassword(ctx, ann), auth.ErrUserNotFound)
+	})
+}
+
+// Two brokers or the command line may add the same user at the same moment.
+func TestParallelCreateUser(t *testing.T) {
+	onEachBackend(t, func(t *testing.T, s *Store) {
+		var wg sync.WaitGroup
+		results := make(chan error, 10)
+		for range cap(results) {
+			wg.Go(func() {
+				results <- s.CreateUser(t.Context(), auth.User{Username: "ann", TokenEpoch: "e", CreatedAt: now()})
+			})
+		}
+		wg.Wait()
+		close(results)
+		created := 0
+		for err := range results {
+			switch {
+			case err == nil:
+				created++
+			case !errors.Is(err, auth.ErrUserExists):
+				t.Error(err)
+			}
+		}
+		if created != 1 {
+			t.Errorf("created %d times", created)
+		}
+	})
+}
+
+func TestTransactionRollsBackOnPanic(t *testing.T) {
+	onEachBackend(t, func(t *testing.T, s *Store) {
+		func() {
+			defer func() { _ = recover() }()
+			_ = s.inTx(t.Context(), func(tx *sql.Tx) error {
+				_, err := s.exec(t.Context(), tx, "INSERT INTO gomqtt_users (username, token_epoch, is_admin, created_at) VALUES (?, ?, ?, ?)", "ann", "e", false, now())
+				must(t, err)
+				panic("test")
+			})
+		}()
+		_, err := s.GetUser(t.Context(), "ann")
+		wantErr(t, "after a panic", err, auth.ErrUserNotFound)
+	})
+}
+
+func TestOpenErrorsHideThePassword(t *testing.T) {
+	const password = "not-for-logs"
+	for _, open := range []func(context.Context, string) (*Store, error){OpenPostgres, OpenMySQL} {
+		for _, dsn := range []string{"host=127.0.0.1 port=x password=" + password, "u:" + password + "@tcp(127.0.0.1", "u:" + password + "@tcp(127.0.0.1:1)/db"} {
+			_, err := open(t.Context(), dsn)
+			if err == nil {
+				t.Fatalf("connected")
+			}
+			if strings.Contains(err.Error(), password) {
+				t.Errorf("the error shows the password")
+			}
+		}
+	}
+}
+
+func TestFilterRegexp(t *testing.T) {
+	for filter, want := range map[string]string{"#": "^", "a/#": "^a(/|$)", "+/b.c": `^[^/]*/b\.c$`, "+/#": "^[^/]*(/|$)"} {
+		if got := filterRegexp(filter); got != want {
+			t.Errorf("filterRegexp(%q) = %q, want %q", filter, got, want)
+		}
+	}
 }

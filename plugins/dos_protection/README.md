@@ -1,5 +1,8 @@
 # DoS Protection Plugin
 
+> The broker does not load this plugin yet, and it does not start with a configuration file that has
+> the settings below. Go code can use the plugin with `NewDoSProtectionPlugin` and a `DoSConfig`.
+
 This plugin provides advanced Denial of Service (DoS) protection features beyond the standard rate limiting, offering robust protection against various types of attacks targeting MQTT brokers.
 
 ## Features
@@ -23,7 +26,6 @@ The DoS protection plugin is configured through the following settings:
     "dos_protection": {
       "enabled": true,
       "connection_rate": 20,
-      "connection_burst": 30,
       "publish_rate": 100,
       "subscribe_rate": 30,
       "byte_rate": 1048576,
@@ -31,7 +33,6 @@ The DoS protection plugin is configured through the following settings:
       "ip_whitelist": ["127.0.0.1", "192.168.0.0/24"],
       "max_connections_per_ip": 10,
       "temporary_ban_duration": "5m",
-      "failed_auth_threshold": 3,
       "connection_flood_interval": "10s",
       "connection_flood_count": 30,
       "global_connection_rate": 200,
@@ -48,7 +49,6 @@ The DoS protection plugin is configured through the following settings:
 | Parameter                   | Type     | Description                                          | Default       |
 | --------------------------- | -------- | ---------------------------------------------------- | ------------- |
 | `connection_rate`           | int      | Maximum connection attempts per IP in window         | 20            |
-| `connection_burst`          | int      | Maximum burst of connections allowed                 | 30            |
 | `publish_rate`              | int      | Maximum publish messages per client in window        | 100           |
 | `subscribe_rate`            | int      | Maximum subscribe requests per client in window      | 30            |
 | `byte_rate`                 | int      | Maximum bytes per client in window                   | 1048576 (1MB) |
@@ -56,7 +56,6 @@ The DoS protection plugin is configured through the following settings:
 | `ip_whitelist`              | []string | IP addresses/CIDR ranges exempt from protection      | []            |
 | `max_connections_per_ip`    | int      | Maximum concurrent connections per IP                | 10            |
 | `temporary_ban_duration`    | string   | Duration for temporary bans                          | "5m"          |
-| `failed_auth_threshold`     | int      | Failed authentication attempts before ban            | 3             |
 | `connection_flood_interval` | string   | Time window for connection flood detection           | "10s"         |
 | `connection_flood_count`    | int      | Connections in interval to trigger flood protection  | 30            |
 | `global_connection_rate`    | int      | Global limit for connections across all IPs          | 200           |

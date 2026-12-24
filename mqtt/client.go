@@ -1,130 +1,228 @@
 package mqtt
 
 import (
-	"log"
+	"log/slog"
 	"net"
+	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/mstgnz/gomqtt/rate"
 )
 
-// Client represents a connected MQTT client
+// Client is one connected client. The reader goroutine handles its packets, the writer
+// goroutine is the only one that writes to the network.
 type Client struct {
-	// Client identification
-	ID       string
-	Username string
+	id           string
+	user         string // empty for an anonymous client
+	connectionID string
+	ip           string
+	conn         net.Conn
+	keepAlive    time.Duration
+	will         *Message
+	connectedAt  time.Time
+	lastSeen     atomic.Int64 // Unix nanoseconds
 
-	// Connection
-	Conn     net.Conn
-	ConnTime time.Time
+	publishLimit   *rate.Limiter // nil means no limit
+	subscribeLimit *rate.Limiter
 
-	// Subscription management
-	Subscriptions map[string]*Subscription
-	subMutex      sync.RWMutex
+	// Encoded packets for the writer. The reader may fill out and wait, so messages with QoS 1 and
+	// 2 have their own channel with a place for every ID.
+	out          chan []byte
+	publishes    chan []byte
+	done         chan struct{}
+	closeOnce    sync.Once
+	writeTimeout time.Duration
+	maxQueue     int
 
-	// State management
-	IsConnected bool
-	LastSeen    time.Time
+	incoming map[uint16]Message // QoS 2 messages before PUBREL, used by the reader only
 
-	// Will message (Last Will and Testament)
-	WillTopic   string
-	WillMessage []byte
-	WillQoS     byte
-	WillRetain  bool
-
-	// MQTT v5.0 specific fields
-	ProtocolVersion       byte
-	SessionExpiryInterval int                 // Session expiry interval in seconds (0 = clean session)
-	WillDelayInterval     int                 // Will delay interval in seconds
-	ReceiveMaximum        int                 // Maximum receive limit for QoS > 0
-	MaximumPacketSize     int                 // Maximum packet size client can receive
-	TopicAliasMaximum     int                 // Maximum topic aliases
-	RequestProblemInfo    bool                // Whether client wants problem info
-	RequestResponseInfo   bool                // Whether client wants response info
-	UserProperties        map[string][]string // User properties from CONNECT
-
-	// Topic aliases (MQTT v5.0)
-	TopicAliases      map[int]string // Alias -> topic mapping
-	topicAliasesMutex sync.RWMutex
+	mu       sync.Mutex      // protects the fields below
+	inflight map[uint16]byte // QoS of the messages that the client has not acknowledged
+	queue    []Message       // waits for a free place in inflight, in the order of arrival
+	live     int             // messages in queue that are not retained ones; only these are limited
+	nextID   uint16
 }
 
-// NewClient creates a new MQTT client
-func NewClient(id string, conn net.Conn) *Client {
-	return &Client{
-		ID:                  id,
-		Conn:                conn,
-		ConnTime:            time.Now(),
-		Subscriptions:       make(map[string]*Subscription),
-		IsConnected:         true,
-		LastSeen:            time.Now(),
-		ProtocolVersion:     4,     // Default to MQTT 3.1.1
-		ReceiveMaximum:      65535, // Default
-		MaximumPacketSize:   0,     // Unlimited by default
-		TopicAliasMaximum:   0,     // No aliases by default
-		RequestProblemInfo:  true,  // Default
-		RequestResponseInfo: false, // Default
-		UserProperties:      make(map[string][]string),
-		TopicAliases:        make(map[int]string),
+func newClient(conn net.Conn, config Config) *Client {
+	c := &Client{
+		conn:         conn,
+		connectedAt:  time.Now().UTC(),
+		out:          make(chan []byte, config.MaxQueue),
+		publishes:    make(chan []byte, maxInflight),
+		done:         make(chan struct{}),
+		writeTimeout: config.WriteTimeout,
+		maxQueue:     config.MaxQueue,
+		incoming:     make(map[uint16]Message),
+		inflight:     make(map[uint16]byte),
+	}
+	c.publishLimit, c.subscribeLimit = config.Limits.perClient()
+	c.lastSeen.Store(c.connectedAt.UnixNano())
+	return c
+}
+
+// close ends the connection. It never blocks, so any goroutine may call it.
+func (c *Client) close(reason string) {
+	c.closeOnce.Do(func() {
+		slog.Debug("mqtt connection closing", "client", c.id, "reason", reason)
+		close(c.done)
+		_ = c.conn.Close()
+	})
+}
+
+// write sends the queued packets. A client that does not read for writeTimeout is closed.
+func (c *Client) write() {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("mqtt writer panic", "client", c.id, "panic", r, "stack", string(debug.Stack()))
+		}
+		c.close("writer ended")
+	}()
+	for {
+		var packet []byte
+		select {
+		case <-c.done:
+			return
+		case packet = <-c.out:
+		case packet = <-c.publishes:
+		}
+		if err := c.conn.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
+			return
+		}
+		if _, err := c.conn.Write(packet); err != nil {
+			slog.Debug("mqtt write", "client", c.id, "error", err)
+			return
+		}
 	}
 }
 
-// Subscribe subscribes a client to a topic
-func (c *Client) Subscribe(topic string, qos byte) *Subscription {
-	c.subMutex.Lock()
-	defer c.subMutex.Unlock()
-
-	sub := NewSubscription(topic, qos, c.ID)
-
-	c.Subscriptions[topic] = sub
-	return sub
-}
-
-// Unsubscribe removes a subscription for this client
-func (c *Client) Unsubscribe(topic string) {
-	c.subMutex.Lock()
-	defer c.subMutex.Unlock()
-
-	delete(c.Subscriptions, topic)
-}
-
-// Disconnect closes the client connection
-func (c *Client) Disconnect() {
-	if c.IsConnected {
-		c.Conn.Close()
-		c.IsConnected = false
+// reply waits for space in the queue. Only the reader of the same client may call it: the wait
+// slows down that client and nobody else.
+func (c *Client) reply(packet []byte) {
+	select {
+	case c.out <- packet:
+	case <-c.done:
 	}
 }
 
-// ProcessWill publishes the client's will message if one is set
-func (c *Client) ProcessWill() bool {
-	// This will be called when a connection is closed unexpectedly
-	if c.WillTopic != "" && len(c.WillMessage) > 0 {
-		log.Printf("Processing will message for client %s on topic %s", c.ID, c.WillTopic)
-		return true
+func (c *Client) replyPacket(p *Packet) {
+	encoded, err := p.Encode()
+	if err != nil {
+		slog.Error("mqtt encode", "client", c.id, "type", p.PacketType, "error", err)
+		c.close("encode error")
+		return
 	}
-	return false
+	c.reply(encoded)
 }
 
-// AddTopicAlias adds a topic alias for MQTT v5.0
-func (c *Client) AddTopicAlias(alias int, topic string) {
-	if c.ProtocolVersion != MQTT_5_0 {
-		return // Only for MQTT v5.0
-	}
-
-	c.topicAliasesMutex.Lock()
-	defer c.topicAliasesMutex.Unlock()
-
-	c.TopicAliases[alias] = topic
+func encodePublish(m Message, id uint16) ([]byte, error) {
+	return NewPublishPacket(m.Topic, m.Payload, m.QoS, id, false, m.Retain).Encode()
 }
 
-// ResolveTopicAlias gets the topic name for an alias
-func (c *Client) ResolveTopicAlias(alias int) (string, bool) {
-	if c.ProtocolVersion != MQTT_5_0 {
-		return "", false // Only for MQTT v5.0
+// deliver sends a message of another client without waiting. A full queue drops QoS 0 and
+// closes a client that is too slow for QoS 1 and 2.
+func (c *Client) deliver(m Message) {
+	if m.QoS > QoS0 {
+		c.enqueue(m)
+		return
 	}
+	packet, err := encodePublish(m, 0)
+	if err != nil {
+		slog.Error("mqtt encode", "topic", m.Topic, "error", err)
+		return
+	}
+	select {
+	case c.out <- packet:
+	default:
+		slog.Debug("message dropped, client is slow", "client", c.id, "topic", m.Topic)
+	}
+}
 
-	c.topicAliasesMutex.RLock()
-	defer c.topicAliasesMutex.RUnlock()
+// deliverRetained sends a retained message after a subscribe. The reader of c calls it, so it
+// may wait, and the number of retained messages does not count as a slow client.
+func (c *Client) deliverRetained(m Message) {
+	if m.QoS > QoS0 {
+		c.enqueue(m)
+		return
+	}
+	packet, err := encodePublish(m, 0)
+	if err != nil {
+		slog.Error("mqtt encode", "topic", m.Topic, "error", err)
+		return
+	}
+	c.reply(packet)
+}
 
-	topic, exists := c.TopicAliases[alias]
-	return topic, exists
+// enqueue sees from m.Retain whether the message answers a subscribe: publish clears the flag.
+func (c *Client) enqueue(m Message) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.queue) == 0 && len(c.inflight) < maxInflight {
+		c.send(m)
+		return
+	}
+	if !m.Retain {
+		if c.live >= c.maxQueue {
+			slog.Warn("client is too slow, connection closed", "client", c.id)
+			c.close("queue full")
+			return
+		}
+		c.live++
+	}
+	c.queue = append(c.queue, m)
+}
+
+// send needs c.mu. It gives the message a free ID and hands it to the writer.
+func (c *Client) send(m Message) {
+	for {
+		c.nextID++
+		if _, used := c.inflight[c.nextID]; c.nextID != 0 && !used {
+			break
+		}
+	}
+	packet, err := encodePublish(m, c.nextID)
+	if err != nil {
+		slog.Error("mqtt encode", "topic", m.Topic, "error", err)
+		return
+	}
+	c.inflight[c.nextID] = m.QoS
+	select {
+	case c.publishes <- packet:
+	default: // only a client that acknowledges messages before it gets them comes here
+		slog.Warn("acknowledgement without a message, connection closed", "client", c.id)
+		c.close("early acknowledgement")
+	}
+}
+
+// acknowledged handles PUBACK (qos 1) and PUBCOMP (qos 2).
+func (c *Client) acknowledged(id uint16, qos byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if sent, ok := c.inflight[id]; !ok || sent != qos {
+		return
+	}
+	delete(c.inflight, id)
+	for len(c.queue) > 0 && len(c.inflight) < maxInflight {
+		next := c.queue[0]
+		c.queue[0] = Message{} // free the payload
+		c.queue = c.queue[1:]
+		if !next.Retain {
+			c.live--
+		}
+		c.send(next)
+	}
+}
+
+// wait blocks the reader until the limiter allows the next packet. The client then feels the
+// limit as a slow connection and loses nothing.
+func (c *Client) wait(limiter *rate.Limiter) bool {
+	for limiter != nil && !limiter.Allow() {
+		select {
+		case <-c.done:
+			return false
+		case <-time.After(limitPoll):
+		}
+	}
+	return true
 }

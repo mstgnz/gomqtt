@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+
+	"github.com/mstgnz/gomqtt/topic"
 )
 
 // MQTT packet types as defined in the MQTT 3.1.1 spec
@@ -44,8 +46,39 @@ const (
 	ConnRefusedNotAuthorized         = 0x05
 )
 
-// ErrInvalidPacket is returned when packet parsing fails
-var ErrInvalidPacket = errors.New("invalid MQTT packet")
+// maxRemainingLength is the largest value of the four byte length field.
+const maxRemainingLength = 268_435_455
+
+// protocolLevel is the level of MQTT 3.1.1.
+const protocolLevel = 4
+
+var (
+	// ErrInvalidPacket is returned when packet parsing fails
+	ErrInvalidPacket = errors.New("invalid MQTT packet")
+	// ErrPacketTooLarge is returned for a packet over the size limit
+	ErrPacketTooLarge = errors.New("MQTT packet too large")
+)
+
+// CONNECT flag bits
+const (
+	flagReserved     = 0x01
+	flagCleanSession = 0x02
+	flagWill         = 0x04
+	flagWillQoS      = 0x18
+	flagWillRetain   = 0x20
+	flagPassword     = 0x40
+	flagUsername     = 0x80
+)
+
+// reservedFlags returns the only allowed low bits of the first byte (MQTT-2.2.2-2).
+func reservedFlags(packetType byte) byte {
+	switch packetType {
+	case PUBREL, SUBSCRIBE, UNSUBSCRIBE:
+		return 0x02
+	default:
+		return 0
+	}
+}
 
 // Packet represents an MQTT control packet
 type Packet struct {
@@ -80,10 +113,13 @@ type Packet struct {
 	// For SUBSCRIBE/UNSUBSCRIBE
 	Topics []string
 	QoSs   []byte
-
-	// Raw packet for easy retrieval
-	rawBytes []byte
 }
+
+// HasUsername reports whether the CONNECT packet carries a username, even an empty one.
+func (p *Packet) HasUsername() bool { return p.ConnectFlags&flagUsername != 0 }
+
+// HasWill reports whether the CONNECT packet carries a will message.
+func (p *Packet) HasWill() bool { return p.ConnectFlags&flagWill != 0 }
 
 // NewConnectPacket creates a new CONNECT packet
 func NewConnectPacket(clientID string, username string, password []byte, cleanSession bool) *Packet {
@@ -282,7 +318,8 @@ func (p *Packet) Encode() ([]byte, error) {
 	firstByte := p.PacketType << 4
 
 	// Add flags if applicable
-	if p.PacketType == PUBLISH {
+	switch p.PacketType {
+	case PUBLISH:
 		if p.Dup {
 			firstByte |= 0x08
 		}
@@ -290,7 +327,7 @@ func (p *Packet) Encode() ([]byte, error) {
 		if p.Retain {
 			firstByte |= 0x01
 		}
-	} else if p.PacketType == PUBREL || p.PacketType == SUBSCRIBE || p.PacketType == UNSUBSCRIBE {
+	case PUBREL, SUBSCRIBE, UNSUBSCRIBE:
 		// These packets have the reserved flag bits set to 0,0,1,0
 		firstByte |= 0x02
 	}
@@ -308,14 +345,7 @@ func (p *Packet) Encode() ([]byte, error) {
 
 // encodeString writes a UTF-8 string to the buffer in MQTT format (2-byte length + data)
 func encodeString(buf *bytes.Buffer, str string) error {
-	strLen := len(str)
-	if strLen > 65535 {
-		return fmt.Errorf("string too long: %d bytes", strLen)
-	}
-
-	binary.Write(buf, binary.BigEndian, uint16(strLen))
-	buf.WriteString(str)
-	return nil
+	return encodeBytes(buf, []byte(str))
 }
 
 // encodeBytes writes a byte array to the buffer in MQTT format (2-byte length + data)
@@ -325,7 +355,7 @@ func encodeBytes(buf *bytes.Buffer, data []byte) error {
 		return fmt.Errorf("data too long: %d bytes", dataLen)
 	}
 
-	binary.Write(buf, binary.BigEndian, uint16(dataLen))
+	buf.Write(binary.BigEndian.AppendUint16(nil, uint16(dataLen)))
 	buf.Write(data)
 	return nil
 }
@@ -333,7 +363,9 @@ func encodeBytes(buf *bytes.Buffer, data []byte) error {
 // encodeConnect encodes the variable header and payload for CONNECT packets
 func (p *Packet) encodeConnect(buf *bytes.Buffer) error {
 	// Protocol name
-	encodeString(buf, p.ProtocolName)
+	if err := encodeString(buf, p.ProtocolName); err != nil {
+		return err
+	}
 
 	// Protocol version
 	buf.WriteByte(p.ProtocolVersion)
@@ -359,26 +391,20 @@ func (p *Packet) encodeConnect(buf *bytes.Buffer) error {
 	buf.WriteByte(connectFlags)
 
 	// Keep alive
-	binary.Write(buf, binary.BigEndian, p.KeepAlive)
+	buf.Write(binary.BigEndian.AppendUint16(nil, p.KeepAlive))
 
-	// Payload - Client ID
-	encodeString(buf, p.ClientID)
-
-	// Will topic & message
+	// Payload: client ID, will, username, password
+	errs := []error{encodeString(buf, p.ClientID)}
 	if p.WillTopic != "" {
-		encodeString(buf, p.WillTopic)
-		encodeBytes(buf, p.WillMessage)
+		errs = append(errs, encodeString(buf, p.WillTopic), encodeBytes(buf, p.WillMessage))
 	}
-
-	// Username & password
 	if p.Username != "" {
-		encodeString(buf, p.Username)
+		errs = append(errs, encodeString(buf, p.Username))
 		if len(p.Password) > 0 {
-			encodeBytes(buf, p.Password)
+			errs = append(errs, encodeBytes(buf, p.Password))
 		}
 	}
-
-	return nil
+	return errors.Join(errs...)
 }
 
 // encodeConnAck encodes the variable header for CONNACK packets
@@ -395,11 +421,13 @@ func (p *Packet) encodeConnAck(buf *bytes.Buffer) error {
 // encodePublish encodes the variable header and payload for PUBLISH packets
 func (p *Packet) encodePublish(buf *bytes.Buffer) error {
 	// Topic name
-	encodeString(buf, p.TopicName)
+	if err := encodeString(buf, p.TopicName); err != nil {
+		return err
+	}
 
 	// Message ID - only included for QoS > 0
 	if p.Qos > 0 {
-		binary.Write(buf, binary.BigEndian, p.MessageID)
+		buf.Write(binary.BigEndian.AppendUint16(nil, p.MessageID))
 	}
 
 	// Payload
@@ -416,11 +444,13 @@ func (p *Packet) encodeMessageIDOnly(buf *bytes.Buffer) error {
 // encodeSubscribe encodes the variable header and payload for SUBSCRIBE packets
 func (p *Packet) encodeSubscribe(buf *bytes.Buffer) error {
 	// Message ID
-	binary.Write(buf, binary.BigEndian, p.MessageID)
+	buf.Write(binary.BigEndian.AppendUint16(nil, p.MessageID))
 
 	// Payload: topic filters and QoS
 	for i, topic := range p.Topics {
-		encodeString(buf, topic)
+		if err := encodeString(buf, topic); err != nil {
+			return err
+		}
 		if i < len(p.QoSs) {
 			buf.WriteByte(p.QoSs[i] & 0x03) // QoS value, masked to 2 bits
 		} else {
@@ -434,7 +464,7 @@ func (p *Packet) encodeSubscribe(buf *bytes.Buffer) error {
 // encodeSubAck encodes the variable header and payload for SUBACK packets
 func (p *Packet) encodeSubAck(buf *bytes.Buffer) error {
 	// Message ID
-	binary.Write(buf, binary.BigEndian, p.MessageID)
+	buf.Write(binary.BigEndian.AppendUint16(nil, p.MessageID))
 
 	// Payload: return codes
 	buf.Write(p.QoSs) // Using QoSs field to store return codes
@@ -445,11 +475,13 @@ func (p *Packet) encodeSubAck(buf *bytes.Buffer) error {
 // encodeUnsubscribe encodes the variable header and payload for UNSUBSCRIBE packets
 func (p *Packet) encodeUnsubscribe(buf *bytes.Buffer) error {
 	// Message ID
-	binary.Write(buf, binary.BigEndian, p.MessageID)
+	buf.Write(binary.BigEndian.AppendUint16(nil, p.MessageID))
 
 	// Payload: topic filters
 	for _, topic := range p.Topics {
-		encodeString(buf, topic)
+		if err := encodeString(buf, topic); err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -477,8 +509,14 @@ func encodeRemainingLength(length int) []byte {
 	return result
 }
 
-// ReadPacket reads and parses an MQTT packet from a reader
+// ReadPacket reads one packet of any size that the protocol allows.
 func ReadPacket(reader io.Reader) (*Packet, error) {
+	return ReadPacketLimit(reader, maxRemainingLength)
+}
+
+// ReadPacketLimit reads one packet and refuses a larger one before it allocates memory for it.
+// maxSize counts the bytes after the fixed header.
+func ReadPacketLimit(reader io.Reader, maxSize int) (*Packet, error) {
 	// Read the first byte (control header)
 	var header [1]byte
 	if _, err := io.ReadFull(reader, header[:]); err != nil {
@@ -495,17 +533,24 @@ func ReadPacket(reader io.Reader) (*Packet, error) {
 		return nil, err
 	}
 
-	// Read the rest of the packet
-	buf := make([]byte, remainingLength)
-	if _, err := io.ReadFull(reader, buf); err != nil {
-		return nil, err
+	if remainingLength > maxSize {
+		return nil, fmt.Errorf("%w: %d bytes, limit %d", ErrPacketTooLarge, remainingLength, maxSize)
+	}
+	if packetType != PUBLISH && flags != reservedFlags(packetType) {
+		return nil, fmt.Errorf("%w: reserved flags %#x in packet type %d", ErrInvalidPacket, flags, packetType)
 	}
 
-	// Create the packet structure
-	packet := &Packet{
-		PacketType: packetType,
-		rawBytes:   append([]byte{header[0]}, buf...),
+	// The buffer grows with the data that arrives, not with the length the client claims.
+	var body bytes.Buffer
+	if _, err := io.CopyN(&body, reader, int64(remainingLength)); err != nil {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
 	}
+	buf := body.Bytes()
+
+	packet := &Packet{PacketType: packetType}
 
 	// Parse according to packet type
 	switch packetType {
@@ -540,7 +585,7 @@ func ReadPacket(reader io.Reader) (*Packet, error) {
 // readRemainingLength reads the remaining length field from the reader
 func readRemainingLength(reader io.Reader) (int, error) {
 	var result int
-	var multiplier int = 1
+	multiplier := 1
 	var encodedByte byte
 
 	for i := 0; i < 4; i++ {
@@ -567,7 +612,8 @@ func readRemainingLength(reader io.Reader) (int, error) {
 	return result, nil
 }
 
-// readString reads a UTF-8 string in MQTT format (2-byte length + data)
+// readString reads a UTF-8 string in MQTT format (2-byte length + data). Ill-formed text is an
+// error, so that no text field of any packet can carry it.
 func readString(data []byte, index *int) (string, error) {
 	if len(data) < *index+2 {
 		return "", ErrInvalidPacket
@@ -582,6 +628,9 @@ func readString(data []byte, index *int) (string, error) {
 
 	str := string(data[*index : *index+length])
 	*index += length
+	if !topic.ValidText(str) {
+		return "", fmt.Errorf("%w: text is not UTF-8 or contains U+0000", ErrInvalidPacket)
+	}
 
 	return str, nil
 }
@@ -626,6 +675,10 @@ func parseConnect(packet *Packet, data []byte, flags byte) (*Packet, error) {
 	}
 	packet.ProtocolVersion = data[index]
 	index++
+	if packet.ProtocolVersion != protocolLevel {
+		// Another level has another layout. The server answers it with CONNACK 0x01.
+		return packet, nil
+	}
 
 	// Connect flags
 	if index >= len(data) {
@@ -636,12 +689,19 @@ func parseConnect(packet *Packet, data []byte, flags byte) (*Packet, error) {
 	index++
 
 	// Parse connect flags
-	packet.CleanSession = (connectFlags & 0x02) > 0
-	willFlag := (connectFlags & 0x04) > 0
-	willQoS := (connectFlags & 0x18) >> 3
-	willRetain := (connectFlags & 0x20) > 0
-	passwordFlag := (connectFlags & 0x40) > 0
-	usernameFlag := (connectFlags & 0x80) > 0
+	packet.CleanSession = connectFlags&flagCleanSession != 0
+	willFlag := connectFlags&flagWill != 0
+	willQoS := (connectFlags & flagWillQoS) >> 3
+	willRetain := connectFlags&flagWillRetain != 0
+	passwordFlag := connectFlags&flagPassword != 0
+	usernameFlag := connectFlags&flagUsername != 0
+	if protocolName != "MQTT" ||
+		connectFlags&flagReserved != 0 || // MQTT-3.1.2-3
+		willQoS > QoS2 || // MQTT-3.1.2-14
+		(!willFlag && (willQoS != 0 || willRetain)) || // MQTT-3.1.2-13, MQTT-3.1.2-15
+		(passwordFlag && !usernameFlag) { // MQTT-3.1.2-22
+		return nil, fmt.Errorf("%w: CONNECT flags %#x", ErrInvalidPacket, connectFlags)
+	}
 
 	// Keep alive
 	if index+2 > len(data) {
@@ -691,6 +751,9 @@ func parseConnect(packet *Packet, data []byte, flags byte) (*Packet, error) {
 		}
 		packet.Password = password
 	}
+	if index != len(data) {
+		return nil, ErrInvalidPacket
+	}
 
 	return packet, nil
 }
@@ -709,7 +772,7 @@ func parseConnAck(packet *Packet, data []byte, flags byte) (*Packet, error) {
 
 // parsePublish parses a PUBLISH packet
 func parsePublish(packet *Packet, data []byte) (*Packet, error) {
-	if len(data) < 2 { // Minimum for topic length
+	if len(data) < 2 || packet.Qos > QoS2 || (packet.Qos == QoS0 && packet.Dup) { // MQTT-3.3.1-2, MQTT-3.3.1-4
 		return nil, ErrInvalidPacket
 	}
 
@@ -729,6 +792,9 @@ func parsePublish(packet *Packet, data []byte) (*Packet, error) {
 		}
 		packet.MessageID = binary.BigEndian.Uint16(data[index : index+2])
 		index += 2
+		if packet.MessageID == 0 { // MQTT-2.3.1-1
+			return nil, ErrInvalidPacket
+		}
 	}
 
 	// Payload
@@ -780,8 +846,14 @@ func parseSubscribe(packet *Packet, data []byte, flags byte) (*Packet, error) {
 		if index >= len(data) {
 			return nil, ErrInvalidPacket
 		}
-		qos = append(qos, data[index]&0x03) // QoS value, masked to 2 bits
+		if data[index] > QoS2 { // MQTT-3.8.3-4
+			return nil, ErrInvalidPacket
+		}
+		qos = append(qos, data[index])
 		index++
+	}
+	if packet.MessageID == 0 || len(topics) == 0 { // MQTT-2.3.1-1, MQTT-3.8.3-3
+		return nil, ErrInvalidPacket
 	}
 
 	packet.Topics = topics
@@ -826,6 +898,9 @@ func parseUnsubscribe(packet *Packet, data []byte, flags byte) (*Packet, error) 
 			return nil, err
 		}
 		topics = append(topics, topicFilter)
+	}
+	if packet.MessageID == 0 || len(topics) == 0 { // MQTT-2.3.1-1, MQTT-3.10.3-2
+		return nil, ErrInvalidPacket
 	}
 
 	packet.Topics = topics

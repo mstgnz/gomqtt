@@ -1,5 +1,10 @@
 # GoMQTT Plugin System
 
+> Only the webhook plugin is connected to the broker. Its settings are in the
+> [configuration guide](../configuration.md#pluginswebhook). The broker does not read the
+> `enabled`, `directory`, `autoload` and `plugin_*` settings below: it does not start with a
+> configuration file that has them. It does not load the other plugins or `.so` files.
+
 This directory contains the plugin system for GoMQTT, which allows extending the broker's functionality without modifying the core codebase.
 
 ## Available Plugins

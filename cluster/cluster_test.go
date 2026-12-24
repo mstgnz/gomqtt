@@ -4,8 +4,6 @@ import (
 	"encoding/json"
 	"testing"
 	"time"
-
-	"github.com/hashicorp/memberlist"
 )
 
 func TestNewCluster(t *testing.T) {
@@ -175,18 +173,3 @@ func TestClusterCallbacks(t *testing.T) {
 		t.Error("Publish callback was not executed")
 	}
 }
-
-// Mock implementation for broadcast testing
-type mockBroadcast struct {
-	message []byte
-}
-
-func (b *mockBroadcast) Invalidates(other memberlist.Broadcast) bool {
-	return false
-}
-
-func (b *mockBroadcast) Message() []byte {
-	return b.message
-}
-
-func (b *mockBroadcast) Finished() {}

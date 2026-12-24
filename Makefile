@@ -2,15 +2,15 @@
 
 # Build the application
 build:
-	go build -o gomqtt ./cmd/main.go
+	go build -o gomqtt ./cmd
 
 # Run the application
 run:
-	go run ./cmd/main.go
+	go run ./cmd
 
 # Run the application with debug mode
 run-debug:
-	go run ./cmd/main.go -config=config/default.json
+	go run ./cmd -config=config/default.json
 
 # Clean up binary
 clean:
@@ -39,7 +39,3 @@ docker-run:
 
 docker-stop:
 	docker-compose down
-
-# Generate mock data for testing
-mock-data:
-	go run ./scripts/mock_data.go 

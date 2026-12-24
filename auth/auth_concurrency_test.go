@@ -1,149 +1,92 @@
 package auth
 
 import (
+	"errors"
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-func TestConcurrentAPIKeyValidation(t *testing.T) {
-	a := New("test-secret")
-
-	// Create a user
-	err := a.RegisterUser("testuser", "password", false)
-	if err != nil {
-		t.Fatalf("RegisterUser failed: %v", err)
-	}
-
-	// Create API keys
-	keys := make([]string, 10)
-	perms := []Permission{{TopicPattern: "test/#", AccessLevel: ReadWrite}}
-
-	for i := range 10 {
-		key, err := a.CreateAPIKey("testuser", "Key "+string(rune(i+65)), perms, time.Hour)
-		if err != nil {
-			t.Fatalf("CreateAPIKey failed: %v", err)
-		}
-		keys[i] = key
-	}
-
-	// Concurrently validate keys
+func TestOnlyOneOfManyEqualUsersIsCreated(t *testing.T) {
+	a := newAuth(t, newFakeStore())
+	var created atomic.Int32
 	var wg sync.WaitGroup
-	concurrency := 10
-	iterations := 100
-
-	for i := range concurrency {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-
-			for j := range iterations {
-				keyIndex := (id + j) % len(keys)
-				_, err := a.ValidateAPIKey(keys[keyIndex])
-				if err != nil {
-					t.Errorf("ValidateAPIKey(%s) failed: %v", keys[keyIndex], err)
-				}
+	for range 20 {
+		wg.Go(func() {
+			switch _, err := a.addUser(t.Context(), User{Username: "ann"}); {
+			case err == nil:
+				created.Add(1)
+			case !errors.Is(err, ErrUserExists):
+				t.Error(err)
 			}
-		}(i)
+		})
 	}
-
 	wg.Wait()
-}
-
-func TestConcurrentUserOperations(t *testing.T) {
-	a := New("test-secret")
-
-	// Create users concurrently
-	var wg sync.WaitGroup
-	concurrency := 10
-
-	for i := range concurrency {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-
-			username := "user" + string(rune(id+65))
-
-			// Register user
-			err := a.RegisterUser(username, "password", false)
-			if err != nil {
-				t.Errorf("RegisterUser(%s) failed: %v", username, err)
-				return
-			}
-
-			// Add permissions
-			err = a.AddUserPermission(username, "topic/"+username+"/#", ReadWrite)
-			if err != nil {
-				t.Errorf("AddUserPermission for %s failed: %v", username, err)
-				return
-			}
-
-			// Register client
-			clientID := "client" + string(rune(id+65))
-			err = a.RegisterClient(clientID, username)
-			if err != nil {
-				t.Errorf("RegisterClient(%s) failed: %v", clientID, err)
-				return
-			}
-
-			// Check permission
-			err = a.CheckTopicPermission(clientID, "topic/"+username+"/data", true)
-			if err != nil {
-				t.Errorf("CheckTopicPermission for %s failed: %v", username, err)
-			}
-		}(i)
-	}
-
-	wg.Wait()
-
-	// Verify all users were created
-	for i := range concurrency {
-		username := "user" + string(rune(i+65))
-		user, err := a.GetUser(username)
-		if err != nil {
-			t.Errorf("GetUser(%s) failed: %v", username, err)
-			continue
-		}
-
-		if len(user.Permissions) != 1 {
-			t.Errorf("Expected 1 permission for %s, got %d", username, len(user.Permissions))
-		}
+	if created.Load() != 1 {
+		t.Fatalf("created %d times", created.Load())
 	}
 }
 
-func TestConcurrentTokenValidation(t *testing.T) {
-	a := New("test-secret")
-
-	// Generate tokens
-	tokens := make([]string, 5)
-
+// Two admins deleted at the same moment must not leave the broker without one.
+func TestParallelDeletesKeepOneAdmin(t *testing.T) {
+	a := newAuth(t, newFakeStore())
 	for i := range 5 {
-		token, err := a.GenerateToken("client"+string(rune(i+65)), "user"+string(rune(i+65)), time.Hour)
-		if err != nil {
-			t.Fatalf("GenerateToken failed: %v", err)
-		}
-		tokens[i] = token
+		addUser(t, a, fmt.Sprint("admin", i), true)
 	}
-
-	// Concurrently validate tokens
 	var wg sync.WaitGroup
-	concurrency := 20
-	iterations := 50
+	for i := range 5 {
+		wg.Go(func() { _ = a.DeleteUser(t.Context(), fmt.Sprint("admin", i)) })
+	}
+	wg.Wait()
+	if got := len(a.Users()); got != 1 {
+		t.Fatalf("%d admins left", got)
+	}
+}
 
-	for i := range concurrency {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-
-			for j := range iterations {
-				tokenIndex := (id + j) % len(tokens)
-				_, err := a.ValidateToken(tokens[tokenIndex])
-				if err != nil {
-					t.Errorf("ValidateToken(%s) failed: %v", tokens[tokenIndex], err)
-				}
-			}
-		}(i)
+// Logins and key checks used to write under a read lock.
+func TestParallelLoginsChangesAndChecks(t *testing.T) {
+	ctx := t.Context()
+	a := newAuth(t, newFakeStore())
+	addUser(t, a, "root", true)
+	addUser(t, a, "ann", false)
+	a.OnChange(func(string) { _ = a.AuthorizePublish("ann", "c", "a") }) // the broker asks back
+	secret, _, err := a.CreateAPIKey(ctx, "ann", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := a.IssueToken("ann", time.Hour)
+	if err != nil {
+		t.Fatal(err)
 	}
 
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			for range 10 {
+				pattern := fmt.Sprint("t", i)
+				steps := []error{
+					a.SetPermission(ctx, "ann", Permission{pattern, ReadWrite}),
+					a.AuthorizePublish("ann", "c", pattern),
+					a.RemovePermission(ctx, "ann", pattern),
+				}
+				_, err := a.Authenticate(ctx, "ann", testPassword)
+				steps = append(steps, err)
+				_, err = a.AuthenticateAPIKey(secret)
+				steps = append(steps, err)
+				_, err = a.AuthenticateToken(token)
+				steps = append(steps, err)
+				if err := errors.Join(steps...); err != nil {
+					t.Error(err)
+					return
+				}
+				_ = a.Users()
+			}
+		})
+	}
 	wg.Wait()
+	if user, _ := a.User("ann"); len(user.Permissions) != 0 {
+		t.Errorf("permissions left: %v", user.Permissions)
+	}
 }

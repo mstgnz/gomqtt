@@ -1,61 +1,39 @@
+# Put GOMQTT_AUTH_JWT_SECRET and GOMQTT_DATABASE_PASSWORD into a .env file next to this one,
+# each with a value from: openssl rand -hex 32
+# Then create the first admin: docker compose exec gomqtt /app/gomqtt user create --admin NAME
 services:
   gomqtt:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    build: .
     ports:
       - "1883:1883" # MQTT
-      - "8080:8080" # REST API
-      - "8081:8081" # Admin Panel
+      - "9001:9001" # MQTT over WebSocket
+      - "127.0.0.1:8080:8080" # REST API, put a TLS proxy in front before you open it
+      - "127.0.0.1:8081:8081" # Admin panel
     environment:
-      - DB_HOST=postgres
-      - DB_PORT=5432
-      - DB_USER=postgres
-      - DB_PASSWORD=postgres
-      - DB_NAME=gomqtt
-      - DB_SSLMODE=disable
-      - JWT_SECRET=change-me-in-production
-      - REDIS_HOST=redis
-      - REDIS_PORT=6379
-    volumes:
-      - ./config:/app/config
-      - ./plugins:/app/plugins
+      GOMQTT_AUTH_JWT_SECRET: ${GOMQTT_AUTH_JWT_SECRET:?set it in .env}
+      GOMQTT_ADMIN_HOST: 0.0.0.0 # inside the container, the port above stays local
+      GOMQTT_DATABASE_HOST: postgres
+      GOMQTT_DATABASE_PASSWORD: ${GOMQTT_DATABASE_PASSWORD:?set it in .env}
+      GOMQTT_DATABASE_SSL_MODE: disable
     depends_on:
-      - postgres
-      - redis
+      postgres:
+        condition: service_healthy
     restart: unless-stopped
-    networks:
-      - gomqtt-network
 
   postgres:
-    image: postgres:16-alpine
-    ports:
-      - "5432:5432"
+    image: postgres:17-alpine
     environment:
-      - POSTGRES_USER=postgres
-      - POSTGRES_PASSWORD=postgres
-      - POSTGRES_DB=gomqtt
+      POSTGRES_USER: gomqtt
+      POSTGRES_PASSWORD: ${GOMQTT_DATABASE_PASSWORD:?set it in .env}
+      POSTGRES_DB: gomqtt
     volumes:
-      - postgres-data:/var/lib/postgresql/data
+      - postgres17-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gomqtt"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
     restart: unless-stopped
-    networks:
-      - gomqtt-network
-
-  redis:
-    image: redis:7-alpine
-    ports:
-      - "6379:6379"
-    volumes:
-      - redis-data:/data
-    restart: unless-stopped
-    networks:
-      - gomqtt-network
-    command: redis-server --appendonly yes
-
-networks:
-  gomqtt-network:
-    driver: bridge
 
 volumes:
-  postgres-data:
-  redis-data:
+  postgres17-data:

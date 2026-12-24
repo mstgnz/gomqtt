@@ -3,13 +3,13 @@ groups:
   rules:
   # System resource alerts
   - alert: HighCpuUsage
-    expr: gomqtt_system_cpu_percent > 80
+    expr: rate(process_cpu_seconds_total{job=~"gomqtt.*"}[5m]) * 100 > 80
     for: 5m
     labels:
       severity: warning
     annotations:
       summary: "High CPU usage ({{ $value }}%)"
-      description: "GoMQTT instance {{ $labels.instance }} has CPU usage above 80% for more than 5 minutes."
+      description: "GoMQTT instance {{ $labels.instance }} uses more than 80% of one CPU core for more than 5 minutes."
 
   - alert: HighMemoryUsage
     expr: gomqtt_system_memory_bytes / (1024 * 1024 * 1024) > 16

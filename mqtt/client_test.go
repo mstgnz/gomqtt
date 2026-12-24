@@ -1,232 +1,177 @@
 package mqtt
 
 import (
+	"errors"
 	"net"
 	"testing"
 	"time"
 )
 
-// mockConn is a mock net.Conn implementation for testing
-type mockConn struct {
-	readData    []byte
-	writtenData []byte
-	closed      bool
+// pipeClient is a client whose peer reads nothing until the test does.
+func pipeClient(t *testing.T, config Config) (*Client, net.Conn) {
+	t.Helper()
+	config.setDefaults()
+	ours, theirs := net.Pipe()
+	c := newClient(ours, config)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.write()
+	}()
+	t.Cleanup(func() {
+		c.close("test ended")
+		_ = theirs.Close()
+		<-done
+	})
+	return c, theirs
 }
 
-func (m *mockConn) Read(b []byte) (n int, err error) {
-	if len(m.readData) == 0 {
-		return 0, nil
+func closed(c *Client) bool {
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
 	}
-	n = copy(b, m.readData)
-	m.readData = m.readData[n:]
-	return n, nil
 }
 
-func (m *mockConn) Write(b []byte) (n int, err error) {
-	m.writtenData = append(m.writtenData, b...)
-	return len(b), nil
-}
-
-func (m *mockConn) Close() error {
-	m.closed = true
-	return nil
-}
-
-func (m *mockConn) LocalAddr() net.Addr {
-	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1883}
-}
-
-func (m *mockConn) RemoteAddr() net.Addr {
-	return &net.TCPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 12345}
-}
-
-func (m *mockConn) SetDeadline(t time.Time) error {
-	return nil
-}
-
-func (m *mockConn) SetReadDeadline(t time.Time) error {
-	return nil
-}
-
-func (m *mockConn) SetWriteDeadline(t time.Time) error {
-	return nil
-}
-
-func TestClient(t *testing.T) {
-	t.Run("Create client", func(t *testing.T) {
-		conn := &mockConn{}
-		client := NewClient("client123", conn)
-
-		if client.ID != "client123" {
-			t.Errorf("Expected client ID 'client123', got '%s'", client.ID)
+func TestSlowClient(t *testing.T) {
+	t.Run("QoS 0 is dropped and nobody waits", func(t *testing.T) {
+		c, _ := pipeClient(t, Config{MaxQueue: 10})
+		start := time.Now()
+		for range 10_000 {
+			c.deliver(Message{Topic: "t"})
 		}
-		if client.Conn != conn {
-			t.Errorf("Expected connection to be set")
+		if closed(c) || time.Since(start) > time.Second {
+			t.Errorf("closed %v after %v", closed(c), time.Since(start))
 		}
-		if !client.IsConnected {
-			t.Error("Expected client to be connected")
-		}
-		if client.Subscriptions == nil {
-			t.Error("Expected subscriptions map to be initialized")
-		}
-		if len(client.Subscriptions) != 0 {
-			t.Errorf("Expected empty subscriptions, got %d", len(client.Subscriptions))
-		}
-
-		// Check default values
-		if client.ProtocolVersion != 4 {
-			t.Errorf("Expected protocol version 4, got %d", client.ProtocolVersion)
-		}
-		if client.ReceiveMaximum != 65535 {
-			t.Errorf("Expected ReceiveMaximum 65535, got %d", client.ReceiveMaximum)
-		}
-		if client.TopicAliasMaximum != 0 {
-			t.Errorf("Expected TopicAliasMaximum 0, got %d", client.TopicAliasMaximum)
-		}
-		if !client.RequestProblemInfo {
-			t.Error("Expected RequestProblemInfo to be true")
-		}
-		if client.RequestResponseInfo {
-			t.Error("Expected RequestResponseInfo to be false")
+		if n := len(c.out); n > 10 {
+			t.Errorf("%d packets wait, limit 10", n)
 		}
 	})
-
-	t.Run("Subscribe to topic", func(t *testing.T) {
-		conn := &mockConn{}
-		client := NewClient("client123", conn)
-
-		sub := client.Subscribe("sensors/temperature", 1)
-
-		// Check the subscription was added
-		if len(client.Subscriptions) != 1 {
-			t.Errorf("Expected 1 subscription, got %d", len(client.Subscriptions))
+	t.Run("QoS 1 closes the connection when the queue is full", func(t *testing.T) {
+		c, _ := pipeClient(t, Config{MaxQueue: 10})
+		for range maxInflight + 10 {
+			c.deliver(Message{Topic: "t", QoS: QoS1})
 		}
-
-		// Check if it's retrievable
-		if s, ok := client.Subscriptions["sensors/temperature"]; !ok || s != sub {
-			t.Error("Subscription not found or incorrect in map")
+		if closed(c) {
+			t.Fatal("closed although the queue had space")
 		}
-
-		// Check subscription properties
-		if sub.Topic != "sensors/temperature" {
-			t.Errorf("Expected topic 'sensors/temperature', got '%s'", sub.Topic)
-		}
-		if sub.QoS != 1 {
-			t.Errorf("Expected QoS 1, got %d", sub.QoS)
-		}
-		if sub.ClientID != "client123" {
-			t.Errorf("Expected ClientID client123, got %s", sub.ClientID)
+		c.deliver(Message{Topic: "t", QoS: QoS1})
+		if !closed(c) {
+			t.Error("still open with a full queue")
 		}
 	})
+	t.Run("a write that hangs closes the connection", func(t *testing.T) {
+		c, _ := pipeClient(t, Config{WriteTimeout: 50 * time.Millisecond})
+		c.deliver(Message{Topic: "t"})
+		eventually(t, "connection closed", func() bool { return closed(c) })
+	})
+}
 
-	t.Run("Unsubscribe from topic", func(t *testing.T) {
-		conn := &mockConn{}
-		client := NewClient("client123", conn)
-
-		client.Subscribe("sensors/temperature", 1)
-		client.Subscribe("sensors/humidity", 0)
-
-		// Verify we have 2 subscriptions
-		if len(client.Subscriptions) != 2 {
-			t.Errorf("Expected 2 subscriptions, got %d", len(client.Subscriptions))
+// The reader waits while it sends retained messages. That must not make the client look slow.
+func TestRetainedMessagesDoNotMakeAClientSlow(t *testing.T) {
+	t.Run("QoS 1", func(t *testing.T) {
+		c, peer := pipeClient(t, Config{MaxQueue: 10})
+		const retained = maxInflight + 50
+		for i := range retained {
+			c.deliverRetained(Message{Topic: "t", Payload: []byte{byte(i)}, QoS: QoS1, Retain: true})
 		}
-
-		// Unsubscribe from one topic
-		client.Unsubscribe("sensors/temperature")
-
-		// Verify we have 1 subscription left
-		if len(client.Subscriptions) != 1 {
-			t.Errorf("Expected 1 subscription, got %d", len(client.Subscriptions))
+		for i := range 10 {
+			c.deliver(Message{Topic: "t", Payload: []byte{byte(retained + i)}, QoS: QoS1})
 		}
-
-		// The remaining subscription should be sensors/humidity
-		if _, ok := client.Subscriptions["sensors/humidity"]; !ok {
-			t.Error("Expected 'sensors/humidity' subscription to remain")
+		if closed(c) {
+			t.Fatal("closed although only 10 live messages wait")
 		}
-
-		// sensors/temperature should be gone
-		if _, ok := client.Subscriptions["sensors/temperature"]; ok {
-			t.Error("Expected 'sensors/temperature' subscription to be removed")
+		for i := range retained + 10 { // an old retained message must not come after a new one
+			_ = peer.SetReadDeadline(time.Now().Add(testTimeout))
+			p, err := ReadPacket(peer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.Payload[0] != byte(i) {
+				t.Fatalf("message %d arrived at place %d", p.Payload[0], i)
+			}
+			c.acknowledged(p.MessageID, QoS1)
+		}
+		for range maxInflight + 10 {
+			c.deliver(Message{Topic: "t", QoS: QoS1})
+		}
+		if closed(c) {
+			t.Fatal("delivered messages still count as waiting")
+		}
+		c.deliver(Message{Topic: "t", QoS: QoS1})
+		if !closed(c) {
+			t.Error("live messages have no limit any more")
 		}
 	})
-
-	t.Run("Disconnect client", func(t *testing.T) {
-		conn := &mockConn{}
-		client := NewClient("client123", conn)
-
-		if !client.IsConnected {
-			t.Error("Expected client to be connected initially")
+	t.Run("QoS 0", func(t *testing.T) {
+		c, _ := pipeClient(t, Config{MaxQueue: 10})
+		reader := make(chan struct{})
+		go func() {
+			defer close(reader)
+			for range 1000 {
+				c.deliverRetained(Message{Topic: "t", Retain: true})
+			}
+		}()
+		eventually(t, "the reader waits for the writer", func() bool { return len(c.out) == cap(c.out) })
+		c.deliver(Message{Topic: "t", QoS: QoS1})
+		if closed(c) {
+			t.Error("closed although no message with QoS 1 waits")
 		}
-
-		client.Disconnect()
-
-		if client.IsConnected {
-			t.Error("Expected client to be disconnected")
-		}
-		if !conn.closed {
-			t.Error("Expected connection to be closed")
-		}
-
-		// Calling disconnect again shouldn't cause issues
-		client.Disconnect()
+		c.close("test ended")
+		<-reader
 	})
+}
 
-	t.Run("Process will message", func(t *testing.T) {
-		conn := &mockConn{}
-		client := NewClient("client123", conn)
-
-		// No will message set initially
-		if client.ProcessWill() {
-			t.Error("Expected ProcessWill to return false when no will message set")
+func TestQueuedMessagesFollowAcknowledgements(t *testing.T) {
+	c, peer := pipeClient(t, Config{MaxQueue: 50})
+	const count = maxInflight + 50
+	for i := range count {
+		c.deliver(Message{Topic: "t", Payload: []byte{byte(i)}, QoS: QoS1})
+	}
+	used := map[uint16]bool{}
+	for i := range count {
+		_ = peer.SetReadDeadline(time.Now().Add(testTimeout))
+		p, err := ReadPacket(peer)
+		if err != nil {
+			t.Fatal(err)
 		}
-
-		// Set will message
-		client.WillTopic = "last/will"
-		client.WillMessage = []byte("Goodbye!")
-		client.WillQoS = 1
-		client.WillRetain = true
-
-		// Now process will should return true
-		if !client.ProcessWill() {
-			t.Error("Expected ProcessWill to return true when will message is set")
+		if p.Payload[0] != byte(i) {
+			t.Fatalf("message %d arrived at place %d", p.Payload[0], i)
 		}
-	})
-
-	t.Run("Topic aliases", func(t *testing.T) {
-		conn := &mockConn{}
-		client := NewClient("client123", conn)
-
-		// Set protocol version to MQTT 5.0
-		client.ProtocolVersion = MQTT_5_0
-
-		// Add a topic alias
-		client.AddTopicAlias(1, "sensors/temperature")
-
-		// Verify the alias was added
-		topic, exists := client.ResolveTopicAlias(1)
-		if !exists {
-			t.Error("Expected alias 1 to exist")
+		if used[p.MessageID] {
+			t.Fatalf("ID %d was used twice", p.MessageID)
 		}
-		if topic != "sensors/temperature" {
-			t.Errorf("Expected alias 1 to resolve to 'sensors/temperature', got '%s'", topic)
+		used[p.MessageID] = true
+		c.acknowledged(p.MessageID, QoS2) // wrong kind, must not count
+		c.acknowledged(p.MessageID, QoS1)
+		c.acknowledged(p.MessageID, QoS1)
+	}
+	if len(c.inflight) != 0 || len(c.queue) != 0 {
+		t.Errorf("%d inflight, %d queued at the end", len(c.inflight), len(c.queue))
+	}
+}
+
+func TestMessageIDSkipsZeroAndUsedOnes(t *testing.T) {
+	c, _ := pipeClient(t, Config{})
+	c.nextID = 65534
+	c.inflight[1] = QoS1
+	for range 2 {
+		c.deliver(Message{Topic: "t", QoS: QoS1})
+	}
+	for _, id := range []uint16{65535, 2} {
+		if _, ok := c.inflight[id]; !ok {
+			t.Errorf("ID %d is not in use: %v", id, c.inflight)
 		}
+	}
+}
 
-		// Nonexistent alias should return false
-		_, exists = client.ResolveTopicAlias(2)
-		if exists {
-			t.Error("Expected alias 2 to not exist")
-		}
-
-		// Set protocol version to MQTT 3.1.1, aliases shouldn't work
-		client = NewClient("client123", conn)
-		client.ProtocolVersion = 4 // MQTT 3.1.1
-
-		client.AddTopicAlias(1, "sensors/temperature")
-
-		// Verify the alias was not added
-		_, exists = client.ResolveTopicAlias(1)
-		if exists {
-			t.Error("Expected alias to not be added for MQTT 3.1.1 client")
-		}
-	})
+func TestReadPacketLimitChecksBeforeAllocation(t *testing.T) {
+	ours, theirs := net.Pipe()
+	defer func() { _ = errors.Join(ours.Close(), theirs.Close()) }()
+	go func() { _, _ = theirs.Write([]byte{0x30, 0xFF, 0xFF, 0xFF, 0x7F}) }()
+	if _, err := ReadPacketLimit(ours, 1000); !errors.Is(err, ErrPacketTooLarge) {
+		t.Errorf("error = %v, want ErrPacketTooLarge", err)
+	}
 }

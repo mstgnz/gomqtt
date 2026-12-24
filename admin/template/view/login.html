@@ -1,0 +1,10 @@
+{{define "content"}}
+<form class="login" method="post" action="/login">
+    <h1>GoMQTT</h1>
+    {{with .}}<p class="error" role="alert">{{.}}</p>{{end}}
+    <label>Username <input name="username" autocomplete="username" required autofocus></label>
+    <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+    <button>Log in</button>
+    <p class="note">The login works over HTTPS or on localhost.</p>
+</form>
+{{end}}

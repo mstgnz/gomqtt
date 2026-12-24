@@ -336,7 +336,7 @@
       "pluginVersion": "7.5.7",
       "targets": [
         {
-          "expr": "gomqtt_system_cpu_percent{instance=~\".*\"}",
+          "expr": "rate(process_cpu_seconds_total{job=~\"gomqtt.*\"}[5m]) * 100",
           "instant": false,
           "interval": "",
           "legendFormat": "{{instance}}",
