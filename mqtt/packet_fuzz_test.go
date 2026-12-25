@@ -30,16 +30,25 @@ func FuzzReadPacket(f *testing.F) {
 		if err != nil {
 			f.Fatal(err)
 		}
-		f.Add(encoded)
+		f.Add(encoded, false)
 	}
-	f.Add([]byte{0x30, 0xFF, 0xFF, 0xFF, 0x7F})       // the largest length and no data
-	f.Add([]byte{0x30, 0x80, 0x80, 0x80, 0x80, 0x01}) // a length of five bytes
-	f.Add([]byte{0x30, 0x83, 0x00, 0, 1, 'a'})        // a length with a needless byte
+	for _, p := range packetsV5() {
+		f.Add(encode(f, p), true)
+	}
+	for _, v5 := range []bool{false, true} {
+		f.Add([]byte{0x30, 0xFF, 0xFF, 0xFF, 0x7F}, v5)       // the largest length and no data
+		f.Add([]byte{0x30, 0x80, 0x80, 0x80, 0x80, 0x01}, v5) // a length of five bytes
+		f.Add([]byte{0x30, 0x83, 0x00, 0, 1, 'a'}, v5)        // a length with a needless byte
+	}
 
-	f.Fuzz(func(t *testing.T, data []byte) {
+	f.Fuzz(func(t *testing.T, data []byte, v5 bool) {
 		const limit = 1 << 16
+		version := byte(protocolLevel)
+		if v5 {
+			version = protocolLevel5
+		}
 		reader := bytes.NewReader(data)
-		p, err := ReadPacketLimit(reader, limit)
+		p, err := ReadPacketLimit(reader, limit, version)
 		if err != nil {
 			if p != nil {
 				t.Errorf("a packet and an error: %+v, %v", p, err)
@@ -49,7 +58,7 @@ func FuzzReadPacket(f *testing.F) {
 		if read, size := len(data)-reader.Len(), packetSize(data); read != size {
 			t.Errorf("%d bytes read for a packet of %d", read, size)
 		}
-		if p.PacketType == CONNECT && p.ProtocolVersion == protocolLevel &&
+		if p.PacketType == CONNECT &&
 			(!p.HasUsername() && p.Username != "" || !p.HasWill() && p.WillTopic != "" || p.ConnectFlags&flagPassword == 0 && p.Password != nil) {
 			t.Errorf("a field without its flag: %+v", p)
 		}
@@ -60,7 +69,7 @@ func FuzzReadPacket(f *testing.F) {
 		if err != nil {
 			t.Fatalf("cannot write %+v: %v", p, err)
 		}
-		again, err := ReadPacket(bytes.NewReader(encoded))
+		again, err := ReadPacketLimit(bytes.NewReader(encoded), maxRemainingLength, version)
 		if err != nil {
 			t.Fatalf("cannot read %x again: %v", encoded, err)
 		}
@@ -68,7 +77,7 @@ func FuzzReadPacket(f *testing.F) {
 			t.Errorf("%+v became %+v", p, again)
 		}
 		body, _ := binary.Uvarint(encoded[1:])
-		if _, err := ReadPacketLimit(bytes.NewReader(encoded), int(body)-1); !errors.Is(err, ErrPacketTooLarge) {
+		if _, err := ReadPacketLimit(bytes.NewReader(encoded), int(body)-1, version); !errors.Is(err, ErrPacketTooLarge) {
 			t.Errorf("a packet of %d bytes over a limit of %d: %v", body, int(body)-1, err)
 		}
 	})
@@ -81,9 +90,9 @@ func packetSize(data []byte) int {
 	return 1 + width + int(body)
 }
 
-// writable reports whether Encode can express the packet. It leaves empty fields out and knows
-// only MQTT 3.1.1, because the broker itself never sends a CONNECT.
+// writable reports whether Encode can express the CONNECT packet. It leaves empty fields out and
+// knows only the two supported versions, because the broker itself never sends a CONNECT.
 func writable(p *Packet) bool {
-	return p.ProtocolVersion == protocolLevel && p.HasUsername() == (p.Username != "") && p.HasWill() == (p.WillTopic != "") &&
+	return (p.ProtocolVersion == protocolLevel || p.isV5()) && p.HasUsername() == (p.Username != "") && p.HasWill() == (p.WillTopic != "") &&
 		(p.ConnectFlags&flagPassword != 0) == (len(p.Password) > 0)
 }

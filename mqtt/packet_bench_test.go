@@ -173,7 +173,7 @@ func BenchmarkReadRemainingLength(b *testing.B) {
 		b.Run(tc.name, func(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				reader := bytes.NewReader(encoded)
-				_, _ = readRemainingLength(reader)
+				_, _, _ = readRemainingLength(reader)
 			}
 		})
 	}

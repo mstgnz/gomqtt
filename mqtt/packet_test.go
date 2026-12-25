@@ -173,9 +173,9 @@ func TestRemainingLength(t *testing.T) {
 
 			// Test decoding too
 			reader := bytes.NewReader(encoded)
-			decoded, err := readRemainingLength(reader)
-			if err != nil {
-				t.Fatalf("Failed to decode remaining length: %v", err)
+			decoded, shortest, err := readRemainingLength(reader)
+			if err != nil || !shortest {
+				t.Fatalf("Failed to decode remaining length: %v, shortest %v", err, shortest)
 			}
 			if decoded != tc.length {
 				t.Errorf("Expected decoded length %d, got %d", tc.length, decoded)
@@ -188,7 +188,7 @@ func TestRemainingLength(t *testing.T) {
 		// Create an invalid remaining length encoding (5 continuation bytes)
 		invalid := []byte{0x80, 0x80, 0x80, 0x80, 0x80}
 		reader := bytes.NewReader(invalid)
-		_, err := readRemainingLength(reader)
+		_, _, err := readRemainingLength(reader)
 		if err == nil {
 			t.Fatal("Expected error for invalid remaining length, got nil")
 		}
@@ -252,8 +252,7 @@ func TestReadPacketError(t *testing.T) {
 	})
 
 	t.Run("Invalid packet type", func(t *testing.T) {
-		// 0xF0 is not a valid packet type (packet type 15 with reserved flags 0)
-		// 0xF0 would be interpreted as packet type 15 (AUTH in MQTT 5.0) but we need to check against default error
+		// Packet type 15 is AUTH, which only MQTT 5 has.
 		reader := bytes.NewReader([]byte{0xF0, 0x00})
 		_, err := ReadPacket(reader)
 		if err == nil || err.Error() != "unknown packet type: 15" {

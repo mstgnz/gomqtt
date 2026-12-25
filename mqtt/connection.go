@@ -51,7 +51,7 @@ func (s *Server) login(conn net.Conn, reader io.Reader, ip string) (*Client, err
 	if err := conn.SetDeadline(deadline); err != nil {
 		return nil, err
 	}
-	packet, err := ReadPacketLimit(reader, s.config.MaxPacketSize)
+	packet, err := ReadPacketLimit(reader, s.config.MaxPacketSize, protocolLevel)
 	if err != nil {
 		return nil, err
 	}
@@ -198,7 +198,7 @@ func (s *Server) readPackets(c *Client, reader io.Reader) error {
 		if err := c.conn.SetReadDeadline(deadline); err != nil {
 			return err
 		}
-		packet, err := ReadPacketLimit(reader, s.config.MaxPacketSize)
+		packet, err := ReadPacketLimit(reader, s.config.MaxPacketSize, protocolLevel)
 		if err != nil {
 			return err
 		}

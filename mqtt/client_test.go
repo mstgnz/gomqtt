@@ -176,7 +176,7 @@ func TestReadPacketLimitChecksBeforeAllocation(t *testing.T) {
 	ours, theirs := net.Pipe()
 	defer func() { _ = errors.Join(ours.Close(), theirs.Close()) }()
 	go func() { _, _ = theirs.Write([]byte{0x30, 0xFF, 0xFF, 0xFF, 0x7F}) }()
-	if _, err := ReadPacketLimit(ours, 1000); !errors.Is(err, ErrPacketTooLarge) {
+	if _, err := ReadPacketLimit(ours, 1000, protocolLevel); !errors.Is(err, ErrPacketTooLarge) {
 		t.Errorf("error = %v, want ErrPacketTooLarge", err)
 	}
 }
