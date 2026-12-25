@@ -70,16 +70,16 @@ groups:
 
   # Cluster alerts
   - alert: NodeDown
-    expr: up{job="gomqtt-cluster"} == 0
+    expr: up{job=~"gomqtt.*"} == 0
     for: 1m
     labels:
       severity: critical
     annotations:
       summary: "Node down: {{ $labels.instance }}"
-      description: "GoMQTT cluster node {{ $labels.instance }} has been down for more than 1 minute."
+      description: "GoMQTT instance {{ $labels.instance }} has been down for more than 1 minute."
   
   - alert: ClusterNodeImbalance
-    expr: max(gomqtt_connected_clients) by (instance) > 2 * min(gomqtt_connected_clients) by (instance)
+    expr: max(gomqtt_connected_clients) > 2 * min(gomqtt_connected_clients) and max(gomqtt_connected_clients) > 100
     for: 10m
     labels:
       severity: warning

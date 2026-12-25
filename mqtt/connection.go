@@ -11,8 +11,8 @@ import (
 	"net"
 	"time"
 
-	"github.com/mstgnz/gomqtt/plugin"
-	"github.com/mstgnz/gomqtt/topic"
+	"github.com/mstgnz/gomqtt/v2/plugin"
+	"github.com/mstgnz/gomqtt/v2/topic"
 )
 
 const maxClientIDLength = 255 // the store has no space for more
@@ -59,7 +59,7 @@ func (s *Server) login(conn net.Conn, reader io.Reader, ip string) (*Client, err
 		return nil, fmt.Errorf("first packet has type %d, not CONNECT", packet.PacketType)
 	}
 
-	c := newClient(conn, s.config)
+	c := newClient(conn, s.config, &s.counters.sent)
 	c.ip, c.connectionID = ip, rand.Text()
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
@@ -91,6 +91,7 @@ func (s *Server) login(conn net.Conn, reader io.Reader, ip string) (*Client, err
 		s.logout(c, true)
 		return nil, err
 	}
+	s.counters.connections.Add(1)
 	return c, nil
 }
 
@@ -118,12 +119,14 @@ func (s *Server) checkConnect(ctx context.Context, c *Client, p *Packet) (byte, 
 	case s.services.Authenticator != nil:
 		user, err := s.services.Authenticator.Authenticate(ctx, p.Username, string(p.Password))
 		if errors.Is(err, ErrBadCredentials) {
+			s.counters.loginsRefused.Add(1)
 			return ConnRefusedBadUsernameOrPassword, err
 		}
 		if err != nil || user == "" {
 			return ConnRefusedServerUnavailable, fmt.Errorf("login check: %w", err)
 		}
 		c.user = user
+		s.counters.loginsOK.Add(1)
 	}
 
 	if p.HasWill() {
@@ -221,8 +224,10 @@ func (s *Server) handlePacket(c *Client, p *Packet) error {
 	case PUBCOMP:
 		c.session.acknowledged(p.MessageID, QoS2)
 	case SUBSCRIBE:
+		s.counters.subscribes.Add(1)
 		s.handleSubscribe(c, p)
 	case UNSUBSCRIBE:
+		s.counters.unsubscribes.Add(1)
 		if err := s.unsubscribe(c.session, p.Topics, false); err != nil {
 			return fmt.Errorf("unsubscribe not stored: %w", err) // there is no error answer
 		}
@@ -247,6 +252,7 @@ func (s *Server) handlePublish(c *Client, p *Packet) error {
 	if !c.wait(c.publishLimit) {
 		return net.ErrClosed
 	}
+	s.counters.received[p.Qos].Add(1) // the parser refuses QoS 3
 	m := Message{
 		Topic: p.TopicName, Payload: p.Payload, QoS: p.Qos, Retain: p.Retain,
 		ClientID: c.id, Timestamp: time.Now().UTC(),

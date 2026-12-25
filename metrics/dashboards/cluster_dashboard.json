@@ -67,14 +67,14 @@
       "pluginVersion": "7.5.7",
       "targets": [
         {
-          "expr": "gomqtt_cluster_nodes_active",
+          "expr": "sum(up{job=~\"gomqtt.*\"})",
           "instant": false,
           "interval": "",
           "legendFormat": "",
           "refId": "A"
         }
       ],
-      "title": "Active Cluster Nodes",
+      "title": "Nodes That Answer",
       "type": "stat"
     },
     {
@@ -120,14 +120,14 @@
       "pluginVersion": "7.5.7",
       "targets": [
         {
-          "expr": "rate(gomqtt_cluster_messages_forwarded_total[1m])",
+          "expr": "gomqtt_retained_messages",
           "instant": false,
           "interval": "",
-          "legendFormat": "Messages Forwarded Rate",
+          "legendFormat": "{{instance}}",
           "refId": "A"
         }
       ],
-      "title": "Cluster Message Forwarding (per second)",
+      "title": "Retained Messages by Node",
       "type": "timeseries"
     },
     {

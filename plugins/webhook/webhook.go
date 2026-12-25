@@ -18,8 +18,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/mstgnz/gomqtt/plugin"
-	"github.com/mstgnz/gomqtt/topic"
+	"github.com/mstgnz/gomqtt/v2/plugin"
+	"github.com/mstgnz/gomqtt/v2/topic"
 )
 
 const (
@@ -283,9 +283,6 @@ func (p *WebhookPlugin) Shutdown() error {
 	p.client.CloseIdleConnections()
 	return nil
 }
-
-// New creates a plugin instance for the plugin loader.
-func New() any { return NewWebhookPlugin() }
 
 // hostOf keeps the path and the query out of the log: they often carry a token.
 func hostOf(rawURL string) string {

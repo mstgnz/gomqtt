@@ -3,7 +3,7 @@ package mqtt
 import (
 	"time"
 
-	"github.com/mstgnz/gomqtt/rate"
+	"github.com/mstgnz/gomqtt/v2/rate"
 )
 
 const limitPoll = 10 * time.Millisecond

@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 
-	"github.com/mstgnz/gomqtt/auth"
+	"github.com/mstgnz/gomqtt/v2/auth"
 )
 
 var _ auth.Store = (*Store)(nil)

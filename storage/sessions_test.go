@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mstgnz/gomqtt/auth"
+	"github.com/mstgnz/gomqtt/v2/auth"
 )
 
 func sessionByID(t *testing.T, s *Store, id string) *Session {

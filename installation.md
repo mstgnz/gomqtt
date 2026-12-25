@@ -102,7 +102,7 @@ make test-db-down
 | `auth.jwt_secret: set GOMQTT_AUTH_JWT_SECRET ...` at start | the secret is missing or shorter than 32 characters |
 | the broker stops with a database error | storage is on and the database does not answer |
 | the client is refused with code 4 | wrong username or password |
-| the client is refused with code 5 | no username, and `mqtt.allow_anonymous` is `false` |
+| the client is refused with code 5 | no username while `mqtt.allow_anonymous` is `false`, or a plugin such as `dos_protection` refused it |
 | a subscribe gets the code `0x80` | the user has no right to that topic |
 | the admin panel shows the login again and again | the page is open over HTTP on another host than localhost |
 | an MQTT v5 client is refused | only MQTT 3.1.1 works, set the client to version 3.1.1 |

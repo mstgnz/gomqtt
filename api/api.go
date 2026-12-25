@@ -16,11 +16,11 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
-	"github.com/mstgnz/gomqtt/auth"
-	"github.com/mstgnz/gomqtt/httpserver"
-	"github.com/mstgnz/gomqtt/mqtt"
-	"github.com/mstgnz/gomqtt/rate"
-	"github.com/mstgnz/gomqtt/storage"
+	"github.com/mstgnz/gomqtt/v2/auth"
+	"github.com/mstgnz/gomqtt/v2/httpserver"
+	"github.com/mstgnz/gomqtt/v2/mqtt"
+	"github.com/mstgnz/gomqtt/v2/rate"
+	"github.com/mstgnz/gomqtt/v2/storage"
 )
 
 const (
@@ -44,6 +44,7 @@ var docsSpec []byte
 type Broker interface {
 	PublishMessage(publisherID, topic string, payload []byte, qos byte, retain bool) error
 	ListClients() []mqtt.ConnectedClient
+	DisconnectClient(clientID string) bool
 }
 
 // Store is what the API reads from the database.
@@ -116,6 +117,7 @@ func (s *server) routes() []route {
 		{"POST", "/api/publish", anyUser, s.handlePublish},
 		{"GET", "/api/clients", adminOnly, s.handleListClients},
 		{"GET", "/api/clients/{clientID}", adminOnly, s.handleGetClient},
+		{"DELETE", "/api/clients/{clientID}", adminOnly, s.handleDisconnectClient},
 		{"GET", "/api/messages", adminOnly, s.handleMessages},
 		{"GET", "/api/history", adminOnly, s.handleMessages},
 		{"GET", "/api/history/topics/*", adminOnly, s.handleMessages},

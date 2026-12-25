@@ -5,7 +5,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/mstgnz/gomqtt/plugin"
+	"github.com/mstgnz/gomqtt/v2/plugin"
 )
 
 // ErrBadCredentials is what an Authenticator returns for a wrong login. The client gets CONNACK
@@ -101,6 +101,11 @@ type EventSink interface {
 	TriggerEvent(event *plugin.Context) []error
 }
 
+// MessageObserver hears of every message that the broker accepted. It must not block.
+type MessageObserver interface {
+	ObserveMessage(size int, took time.Duration)
+}
+
 // Cluster tells other nodes about local changes.
 type Cluster interface {
 	BroadcastSubscription(clientID, topic string, qos byte)
@@ -116,4 +121,5 @@ type Services struct {
 	Clients       ClientStore
 	Sessions      SessionStore // nil keeps persistent sessions in memory only
 	Events        EventSink
+	Observer      MessageObserver
 }

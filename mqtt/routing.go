@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mstgnz/gomqtt/plugin"
-	"github.com/mstgnz/gomqtt/topic"
+	"github.com/mstgnz/gomqtt/v2/plugin"
+	"github.com/mstgnz/gomqtt/v2/topic"
 )
 
 const subscribeFailure = 0x80 // SUBACK return code
@@ -28,6 +28,7 @@ func (s *Server) PublishMessage(publisherID, name string, payload []byte, qos by
 
 // publish is the only way of a message into the broker, for every QoS, wills and the API.
 func (s *Server) publish(from *Client, m Message) error {
+	start := time.Now()
 	if err := s.trigger(plugin.EventMessagePublish, from, &m); err != nil {
 		return err
 	}
@@ -48,6 +49,9 @@ func (s *Server) publish(from *Client, m Message) error {
 		copied := m
 		copied.QoS = min(m.QoS, target.qos)
 		target.session.deliver(copied)
+	}
+	if s.services.Observer != nil {
+		s.services.Observer.ObserveMessage(len(m.Payload), time.Since(start))
 	}
 	return nil
 }

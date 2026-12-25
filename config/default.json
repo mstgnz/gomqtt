@@ -58,6 +58,9 @@
     "webhook": {
       "enabled": false,
       "endpoints": []
+    },
+    "dos_protection": {
+      "enabled": false
     }
   }
 }

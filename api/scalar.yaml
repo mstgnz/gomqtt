@@ -178,6 +178,17 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      summary: Close the connection of a client (Admin)
+      description: The broker sends the will of the client. The client may connect again.
+      tags: [Clients]
+      parameters:
+        - $ref: '#/components/parameters/clientID'
+      responses:
+        '204': { description: The connection is closed }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
 
   /api/users:
     get:

@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mstgnz/gomqtt/config"
+	"github.com/mstgnz/gomqtt/v2/config"
 )
 
 const (

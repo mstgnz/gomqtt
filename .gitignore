@@ -5,6 +5,7 @@
 *.so
 *.dylib
 gomqtt
+gomqtt-cli
 bin/
 coverage/
 

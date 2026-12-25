@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mstgnz/gomqtt/plugin"
+	"github.com/mstgnz/gomqtt/v2/plugin"
 )
 
 // fakeAuth knows the users "ann" and "mallory" and a set of topics per user.

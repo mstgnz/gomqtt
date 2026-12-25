@@ -5,7 +5,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/mstgnz/gomqtt/topic"
+	"github.com/mstgnz/gomqtt/v2/topic"
 )
 
 // subscriptions finds the receivers of a message.
@@ -133,7 +133,7 @@ func (s *subscription) pick() target {
 			members = append(members, target{sess, qos})
 		}
 	}
-	return members[rand.IntN(len(members))]
+	return members[rand.IntN(len(members))] //nolint:gosec // spreads the load, protects nothing
 }
 
 func (s *subscriptions) filtersOf(sess *session) []string {

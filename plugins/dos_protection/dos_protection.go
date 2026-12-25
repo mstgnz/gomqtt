@@ -9,36 +9,82 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mstgnz/gomqtt/plugin"
+	"github.com/mstgnz/gomqtt/v2/plugin"
 )
 
 const (
-	defaultWindowSeconds  = 60
-	defaultBan            = 5 * time.Minute
-	defaultFloodInterval  = 10 * time.Second
-	defaultMaxBan         = 24 * time.Hour
+	defaultWindow         = 60
+	defaultBan            = 5 * 60
+	defaultFloodInterval  = 10
+	defaultMaxBan         = 24 * 60 * 60
+	maxSeconds            = 365 * 24 * 60 * 60 // far more would overflow a time.Duration
 	violationsBeforeBan   = 3
 	maxProgressiveDoubles = 16
 )
 
-// DoSConfig configures the plugin. A limit of 0 switches that check off.
+// DoSConfig is the plugins.dos_protection section of the configuration. Durations are in seconds.
+// A limit of 0 switches that check off, a duration of 0 means the default.
 type DoSConfig struct {
-	ConnectionRate int      `json:"connection_rate"` // connection attempts per IP and window
-	PublishRate    int      `json:"publish_rate"`    // publishes per client and window
-	SubscribeRate  int      `json:"subscribe_rate"`  // subscribes per client and window
-	ByteRate       int      `json:"byte_rate"`       // payload bytes per client and window
-	WindowSize     int      `json:"window_size"`     // window length in seconds
-	IPWhitelist    []string `json:"ip_whitelist"`    // addresses or CIDR ranges without limits
+	Enabled     bool     `json:"enabled"`
+	WindowSize  int      `json:"window_size"`
+	IPWhitelist []string `json:"ip_whitelist"` // addresses or CIDR ranges without limits
 
-	MaxConnectionsPerIP     int           `json:"max_connections_per_ip"`
-	TemporaryBanDuration    time.Duration `json:"temporary_ban_duration"`
-	ConnectionFloodInterval time.Duration `json:"connection_flood_interval"`
-	ConnectionFloodCount    int           `json:"connection_flood_count"`
-	GlobalConnectionRate    int           `json:"global_connection_rate"` // all IPs, per flood interval
-	ProgressiveBanEnabled   bool          `json:"progressive_ban_enabled"`
-	MaxBanDuration          time.Duration `json:"max_ban_duration"`
-	EnableLogging           bool          `json:"enable_logging"`
+	ConnectionRate          int `json:"connection_rate"`        // connections per address and window
+	MaxConnectionsPerIP     int `json:"max_connections_per_ip"` // open at the same time
+	ConnectionFloodCount    int `json:"connection_flood_count"` // connections per address and flood interval
+	GlobalConnectionRate    int `json:"global_connection_rate"` // connections of all addresses per flood interval
+	ConnectionFloodInterval int `json:"connection_flood_interval"`
+
+	PublishRate   int `json:"publish_rate"`   // messages per client and window
+	ByteRate      int `json:"byte_rate"`      // payload bytes per client and window
+	SubscribeRate int `json:"subscribe_rate"` // topic filters per client and window
+
+	TemporaryBanDuration  int  `json:"temporary_ban_duration"`
+	ProgressiveBanEnabled bool `json:"progressive_ban_enabled"` // each ban is twice as long as the last one
+	MaxBanDuration        int  `json:"max_ban_duration"`
 }
+
+// DefaultConfig limits connections only. How much a client publishes depends on the application.
+func DefaultConfig() DoSConfig {
+	return DoSConfig{
+		WindowSize:     defaultWindow,
+		ConnectionRate: 60, MaxConnectionsPerIP: 100, ConnectionFloodCount: 30, ConnectionFloodInterval: defaultFloodInterval,
+		TemporaryBanDuration: defaultBan, ProgressiveBanEnabled: true, MaxBanDuration: defaultMaxBan,
+	}
+}
+
+// normalize checks the values and sets the default durations.
+func (c *DoSConfig) normalize() error {
+	for name, limit := range map[string]int{
+		"connection_rate": c.ConnectionRate, "max_connections_per_ip": c.MaxConnectionsPerIP,
+		"connection_flood_count": c.ConnectionFloodCount, "global_connection_rate": c.GlobalConnectionRate,
+		"publish_rate": c.PublishRate, "byte_rate": c.ByteRate, "subscribe_rate": c.SubscribeRate,
+	} {
+		if limit < 0 {
+			return fmt.Errorf("dos_protection: %s must not be negative", name)
+		}
+	}
+	for _, d := range []struct {
+		name     string
+		value    *int
+		fallback int
+	}{
+		{"window_size", &c.WindowSize, defaultWindow},
+		{"connection_flood_interval", &c.ConnectionFloodInterval, defaultFloodInterval},
+		{"temporary_ban_duration", &c.TemporaryBanDuration, defaultBan},
+		{"max_ban_duration", &c.MaxBanDuration, defaultMaxBan},
+	} {
+		if *d.value < 0 || *d.value > maxSeconds {
+			return fmt.Errorf("dos_protection: %s must be 0 to %d seconds", d.name, maxSeconds)
+		}
+		if *d.value == 0 {
+			*d.value = d.fallback
+		}
+	}
+	return nil
+}
+
+func seconds(n int) time.Duration { return time.Duration(n) * time.Second }
 
 // tracker holds the counters of one address or one client.
 type tracker struct {
@@ -49,13 +95,24 @@ type tracker struct {
 	bytes       int
 	connections int         // open connections
 	recent      []time.Time // connection times inside the flood interval
-	violations  int
+	violations  int         // since the last window without one
+	violated    bool        // in this window
 	bans        int
 	bannedUntil time.Time
 	lastSeen    time.Time
 }
 
-type connection struct{ ip, clientID string }
+// connection holds the keys of its two trackers.
+type connection struct{ ip, client string }
+
+// clientKey includes the user, because everybody can choose a client ID. A message from the API
+// has no connection and its publisher as the client ID.
+func clientKey(ctx *plugin.Context) string {
+	if ctx.ConnectionID() == "" {
+		return "api\x00" + ctx.ClientID
+	}
+	return "mqtt\x00" + ctx.Username + "\x00" + ctx.ClientID // no name contains U+0000
+}
 
 // DoSProtectionPlugin rejects events that go over a limit and bans repeat offenders for a while.
 type DoSProtectionPlugin struct {
@@ -68,9 +125,9 @@ type DoSProtectionPlugin struct {
 	// nested tracker locks were the cause of the earlier deadlock.
 	mu           sync.Mutex
 	ips          map[string]*tracker
-	clients      map[string]*tracker
+	clients      map[string]*tracker   // by clientKey
 	open         map[string]connection // by connection ID
-	globalRecent []time.Time
+	globalRecent []time.Time           // accepted connections inside the flood interval
 	stop         chan struct{}
 	stopped      chan struct{}
 }
@@ -98,17 +155,8 @@ func (p *DoSProtectionPlugin) Initialize(rawConfig any) error {
 		return fmt.Errorf("dos_protection: configuration must be *DoSConfig, got %T", rawConfig)
 	}
 	config := *raw
-	if config.WindowSize <= 0 {
-		config.WindowSize = defaultWindowSeconds
-	}
-	if config.TemporaryBanDuration <= 0 {
-		config.TemporaryBanDuration = defaultBan
-	}
-	if config.ConnectionFloodInterval <= 0 {
-		config.ConnectionFloodInterval = defaultFloodInterval
-	}
-	if config.MaxBanDuration <= 0 {
-		config.MaxBanDuration = defaultMaxBan
+	if err := config.normalize(); err != nil {
+		return err
 	}
 	whitelist, err := parseWhitelist(config.IPWhitelist)
 	if err != nil {
@@ -122,7 +170,7 @@ func (p *DoSProtectionPlugin) Initialize(rawConfig any) error {
 	}
 	p.config, p.whitelist = config, whitelist
 	p.stop, p.stopped = make(chan struct{}), make(chan struct{})
-	go p.cleanupLoop(time.Duration(config.WindowSize)*time.Second, p.stop, p.stopped)
+	go p.cleanupLoop(seconds(config.WindowSize), p.stop, p.stopped)
 	return nil
 }
 
@@ -163,32 +211,35 @@ func (p *DoSProtectionPlugin) handleClientConnect(ctx *plugin.Context) error {
 		return nil
 	}
 	now := p.now()
-	address, client := p.lookup(p.ips, ip, now), p.lookup(p.clients, ctx.ClientID, now)
+	key := clientKey(ctx)
+	address, client := p.lookup(p.ips, ip, now), p.lookup(p.clients, key, now)
 	if now.Before(address.bannedUntil) || now.Before(client.bannedUntil) {
 		return errors.New("connection rejected: temporarily banned")
 	}
 
-	interval := p.config.ConnectionFloodInterval
-	p.globalRecent = append(since(p.globalRecent, now.Add(-interval)), now)
-	if over(len(p.globalRecent), p.config.GlobalConnectionRate) {
+	interval := seconds(p.config.ConnectionFloodInterval)
+	p.globalRecent = since(p.globalRecent, now.Add(-interval))
+	if over(len(p.globalRecent)+1, p.config.GlobalConnectionRate) {
 		return errors.New("connection rejected: global connection rate exceeded")
 	}
 	address.recent = append(since(address.recent, now.Add(-interval)), now)
 	if over(len(address.recent), p.config.ConnectionFloodCount) {
-		p.ban(address, "ip", ip, now)
+		p.ban(address, now, "ip", ip)
 		return errors.New("connection rejected: connection flood")
 	}
 	address.attempts++
 	if over(address.attempts, p.config.ConnectionRate) {
-		p.violation(address, "ip", ip, now)
+		p.violation(address, now, "ip", ip)
 		return errors.New("connection rejected: connection rate exceeded")
 	}
 	if over(address.connections+1, p.config.MaxConnectionsPerIP) {
 		return errors.New("connection rejected: too many connections from this address")
 	}
 
+	// Only accepted connections count: clients that keep trying would hold the limit forever.
+	p.globalRecent = append(p.globalRecent, now)
 	if id := ctx.ConnectionID(); id != "" {
-		p.open[id] = connection{ip: ip, clientID: ctx.ClientID}
+		p.open[id] = connection{ip: ip, client: key}
 		address.connections++
 		client.connections++
 	}
@@ -206,7 +257,7 @@ func (p *DoSProtectionPlugin) handleClientDisconnect(ctx *plugin.Context) error 
 	delete(p.open, ctx.ConnectionID())
 	now := p.now()
 	p.lookup(p.ips, conn.ip, now).connections--
-	p.lookup(p.clients, conn.clientID, now).connections--
+	p.lookup(p.clients, conn.client, now).connections--
 	return nil
 }
 
@@ -233,60 +284,76 @@ func (p *DoSProtectionPlugin) count(ctx *plugin.Context, action string, exceeded
 		return nil
 	}
 	now := p.now()
-	t := p.lookup(p.clients, ctx.ClientID, now)
+	t := p.lookup(p.clients, clientKey(ctx), now)
 	if now.Before(t.bannedUntil) {
 		return fmt.Errorf("%s rejected: temporarily banned", action)
 	}
 	if exceeded(t) {
-		p.violation(t, "client", ctx.ClientID, now)
+		if ctx.ConnectionID() == "" {
+			p.violation(t, now, "api_user", ctx.ClientID)
+		} else {
+			p.violation(t, now, "client", ctx.ClientID, "user", ctx.Username)
+		}
 		return fmt.Errorf("%s rejected: rate exceeded", action)
 	}
 	return nil
 }
 
-// lookup returns the tracker of key and starts a new window when the old one is over.
+// lookup returns the tracker of key and starts a new window when the old one is over. A window
+// without a violation clears the violations, MaxBanDuration without a ban clears the ban count.
 func (p *DoSProtectionPlugin) lookup(trackers map[string]*tracker, key string, now time.Time) *tracker {
 	t, ok := trackers[key]
 	if !ok {
 		t = &tracker{windowStart: now}
 		trackers[key] = t
 	}
-	if now.Sub(t.windowStart) >= p.window() {
-		t.windowStart = now
+	if elapsed := now.Sub(t.windowStart); elapsed >= p.window() {
+		if !t.violated || elapsed >= 2*p.window() {
+			t.violations = 0
+		}
+		t.windowStart, t.violated = now, false
 		t.attempts, t.publishes, t.subscribes, t.bytes = 0, 0, 0, 0
+	}
+	if now.After(p.banCountEnd(t)) {
+		t.bans = 0
 	}
 	t.lastSeen = now
 	return t
 }
 
 func (p *DoSProtectionPlugin) window() time.Duration {
-	return time.Duration(p.config.WindowSize) * time.Second
+	return seconds(p.config.WindowSize)
 }
 
-func (p *DoSProtectionPlugin) violation(t *tracker, kind, key string, now time.Time) {
+// banCountEnd is later than the ban, so that a repeat offender gets a longer one.
+func (p *DoSProtectionPlugin) banCountEnd(t *tracker) time.Time {
+	return t.bannedUntil.Add(seconds(p.config.MaxBanDuration))
+}
+
+// violation counts one. who are the log attributes that name the offender.
+func (p *DoSProtectionPlugin) violation(t *tracker, now time.Time, who ...any) {
+	t.violated = true
 	t.violations++
 	if t.violations >= violationsBeforeBan {
-		p.ban(t, kind, key, now)
+		p.ban(t, now, who...)
 	}
 }
 
-func (p *DoSProtectionPlugin) ban(t *tracker, kind, key string, now time.Time) {
-	duration := p.config.TemporaryBanDuration
+func (p *DoSProtectionPlugin) ban(t *tracker, now time.Time, who ...any) {
+	duration, longest := seconds(p.config.TemporaryBanDuration), seconds(p.config.MaxBanDuration)
 	if p.config.ProgressiveBanEnabled {
 		for range min(t.bans, maxProgressiveDoubles) {
-			if duration >= p.config.MaxBanDuration {
+			if duration >= longest {
 				break
 			}
 			duration *= 2
 		}
 	}
-	duration = min(duration, p.config.MaxBanDuration)
+	duration = min(duration, longest)
 	t.bans++
 	t.violations = 0
 	t.bannedUntil = now.Add(duration)
-	if p.config.EnableLogging {
-		slog.Warn("temporary ban", "kind", kind, "key", key, "duration", duration, "count", t.bans)
-	}
+	slog.Warn("temporary ban", append(who, "duration", duration, "count", t.bans)...)
 }
 
 func (p *DoSProtectionPlugin) cleanupLoop(every time.Duration, stop <-chan struct{}, stopped chan<- struct{}) {
@@ -303,8 +370,7 @@ func (p *DoSProtectionPlugin) cleanupLoop(every time.Duration, stop <-chan struc
 	}
 }
 
-// cleanup forgets idle trackers. A ban count outlives its ban by MaxBanDuration, so that a
-// repeat offender still gets the longer ban.
+// cleanup forgets idle trackers, with a ban count only after its end.
 func (p *DoSProtectionPlugin) cleanup() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -313,7 +379,7 @@ func (p *DoSProtectionPlugin) cleanup() {
 		for key, t := range trackers {
 			keepUntil := t.lastSeen.Add(2 * p.window())
 			if t.bans > 0 {
-				keepUntil = t.bannedUntil.Add(p.config.MaxBanDuration)
+				keepUntil = p.banCountEnd(t)
 			}
 			if t.connections == 0 && now.After(keepUntil) {
 				delete(trackers, key)
@@ -334,9 +400,6 @@ func (p *DoSProtectionPlugin) Shutdown() error {
 	}
 	return nil
 }
-
-// New creates a plugin instance for the plugin loader.
-func New() any { return NewDoSProtectionPlugin() }
 
 func over(count, limit int) bool { return limit > 0 && count > limit }
 

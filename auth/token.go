@@ -13,7 +13,7 @@ import (
 
 const (
 	tokenIssuer   = "gomqtt"
-	tokenAudience = "gomqtt-api"
+	tokenAudience = "gomqtt-api" //nolint:gosec // a name, not a secret
 	apiKeyPrefix  = "gmq_"
 )
 

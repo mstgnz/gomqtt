@@ -16,8 +16,10 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
-	"github.com/mstgnz/gomqtt/plugins/webhook"
-	"github.com/mstgnz/gomqtt/proxy"
+	"github.com/mstgnz/gomqtt/v2/plugins"
+	"github.com/mstgnz/gomqtt/v2/plugins/dos_protection"
+	"github.com/mstgnz/gomqtt/v2/plugins/webhook"
+	"github.com/mstgnz/gomqtt/v2/proxy"
 )
 
 // Storage types.
@@ -34,16 +36,16 @@ const (
 
 // Config represents the broker configuration
 type Config struct {
-	MQTT     MQTT     `json:"mqtt"`
-	API      Listener `json:"api"`
-	Admin    Listener `json:"admin"`
-	Metrics  Metrics  `json:"metrics"`
-	Auth     Auth     `json:"auth"`
-	Database Database `json:"database"`
-	Storage  Storage  `json:"storage"`
-	Plugins  Plugins  `json:"plugins"`
-	Logging  Logging  `json:"logging"`
-	Cluster  Cluster  `json:"cluster"`
+	MQTT     MQTT           `json:"mqtt"`
+	API      Listener       `json:"api"`
+	Admin    Listener       `json:"admin"`
+	Metrics  Metrics        `json:"metrics"`
+	Auth     Auth           `json:"auth"`
+	Database Database       `json:"database"`
+	Storage  Storage        `json:"storage"`
+	Plugins  plugins.Config `json:"plugins"`
+	Logging  Logging        `json:"logging"`
+	Cluster  Cluster        `json:"cluster"`
 
 	// TrustedProxies are the reverse proxies whose X-Forwarded-For header names the visitor.
 	TrustedProxies []string `json:"trusted_proxies"`
@@ -175,11 +177,6 @@ type Storage struct {
 	BatchSize        int    `json:"batch_size"`
 }
 
-// Plugins holds the settings of the built-in plugins.
-type Plugins struct {
-	Webhook webhook.WebhookConfig `json:"webhook"`
-}
-
 // Logging holds the log settings.
 type Logging struct {
 	Level  string `json:"level"`
@@ -227,6 +224,7 @@ func DefaultConfig() *Config {
 
 	cfg.Database = Database{Host: "localhost", User: "gomqtt", DBName: "gomqtt", SSLMode: "prefer"}
 	cfg.Storage = Storage{Enabled: true, Type: Postgres, MessageRetention: 24, CleanupInterval: 6, BatchSize: 100}
+	cfg.Plugins.DoSProtection = dos_protection.DefaultConfig()
 	cfg.Logging = Logging{Level: "info", Format: "text"}
 	cfg.Cluster = Cluster{NodeHost: "127.0.0.1", NodePort: 7946, GossipPort: 7947, SyncInterval: 30}
 	return cfg
@@ -237,7 +235,7 @@ func DefaultConfig() *Config {
 func LoadConfig(path string) (*Config, error) {
 	cfg := DefaultConfig()
 	if path != "" {
-		data, err := os.ReadFile(path)
+		data, err := os.ReadFile(path) //nolint:gosec // the path is an argument of the program
 		if err != nil {
 			return nil, fmt.Errorf("failed to read config file: %w", err)
 		}

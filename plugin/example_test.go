@@ -5,7 +5,7 @@ import (
 	"log"
 	"time"
 
-	"github.com/mstgnz/gomqtt/plugin"
+	"github.com/mstgnz/gomqtt/v2/plugin"
 )
 
 // This example demonstrates how to create and use plugins with the plugin system

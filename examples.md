@@ -1,6 +1,8 @@
 # 📚 GoMQTT Code Examples
 
-This document contains various code examples for interacting with the GoMQTT broker.
+Replace `NAME` and `PASSWORD` with a user of the broker that has a right to the topic. Use an MQTT 3.1.1
+client: the broker refuses MQTT 5. A web page from another address can connect only
+when `mqtt.websocket.allowed_origins` lists that address.
 
 ## 📡 MQTT Client Examples
 
@@ -13,7 +15,10 @@ npm install mqtt
 ```javascript
 import mqtt from "mqtt";
 
-const client = mqtt.connect("wss://broker-address:port");
+const client = mqtt.connect("wss://broker-address:9443/mqtt", {
+  username: "NAME",
+  password: "PASSWORD",
+});
 
 client.on("connect", () => {
   client.subscribe("sensor/temperature");
@@ -33,6 +38,7 @@ import (
 
 func main() {
     opts := MQTT.NewClientOptions().AddBroker("tcp://broker-address:1883")
+    opts.SetUsername("NAME").SetPassword("PASSWORD")
     client := MQTT.NewClient(opts)
 
     if token := client.Connect(); token.Wait() && token.Error() != nil {
@@ -57,36 +63,35 @@ import (
     "crypto/tls"
     "crypto/x509"
     "fmt"
-    "io/ioutil"
+    "os"
 
     MQTT "github.com/eclipse/paho.mqtt.golang"
 )
 
 func main() {
-    // TLS configuration
-    tlsConfig := &tls.Config{}
-
-    // Verify certificates (can be set to false for self-signed certificates)
-    tlsConfig.InsecureSkipVerify = false
-
-    // Add CA certificate (for validating self-signed certificates)
-    caCert, err := ioutil.ReadFile("certs/ca.crt")
-    if err == nil {
-        caCertPool := x509.NewCertPool()
-        caCertPool.AppendCertsFromPEM(caCert)
-        tlsConfig.RootCAs = caCertPool
+    // The CA that signed the certificate of the broker. Leave RootCAs out for a public CA.
+    caCert, err := os.ReadFile("certs/ca.crt")
+    if err != nil {
+        panic(err)
     }
+    roots := x509.NewCertPool()
+    if !roots.AppendCertsFromPEM(caCert) {
+        panic("certs/ca.crt has no certificate")
+    }
+    tlsConfig := &tls.Config{RootCAs: roots}
 
-    // Client certificate (for mTLS)
+    // Only for a broker with mqtt.tls.require_client_cert
     cert, err := tls.LoadX509KeyPair("certs/client.crt", "certs/client.key")
-    if err == nil {
-        tlsConfig.Certificates = []tls.Certificate{cert}
+    if err != nil {
+        panic(err)
     }
+    tlsConfig.Certificates = []tls.Certificate{cert}
 
     // MQTT client configuration
     opts := MQTT.NewClientOptions()
     opts.AddBroker("ssl://broker-address:8883")
     opts.SetClientID("secure-client")
+    opts.SetUsername("NAME").SetPassword("PASSWORD")
     opts.SetTLSConfig(tlsConfig)
 
     client := MQTT.NewClient(opts)
@@ -123,6 +128,8 @@ var options = {
   timeout: 3,
   keepAliveInterval: 60,
   useSSL: mqttConfig.useSSL,
+  userName: "NAME",
+  password: "PASSWORD",
   onSuccess: function () {
     console.log("Secure WebSocket connection established!");
 

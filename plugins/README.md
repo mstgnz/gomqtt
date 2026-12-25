@@ -1,173 +1,54 @@
-# GoMQTT Plugin System
+# Plugins
 
-> Only the webhook plugin is connected to the broker. Its settings are in the
-> [configuration guide](../configuration.md#pluginswebhook). The broker does not read the
-> `enabled`, `directory`, `autoload` and `plugin_*` settings below: it does not start with a
-> configuration file that has them. It does not load the other plugins or `.so` files.
+Two plugins are part of the broker. Both are off by default.
 
-This directory contains the plugin system for GoMQTT, which allows extending the broker's functionality without modifying the core codebase.
+| Plugin | What it does | Settings |
+| --- | --- | --- |
+| `webhook` | sends published messages to HTTP addresses | [configuration](../configuration.md#pluginswebhook) |
+| `dos_protection` | limits and bans addresses and clients | [its own page](dos_protection/README.md) |
 
-## Available Plugins
+`dos_protection` runs first, so the webhook does not send a message that it refused.
 
-GoMQTT comes with the following built-in plugins:
+## Write your own
 
-| Plugin       | Description                                     | Directory                |
-| ------------ | ----------------------------------------------- | ------------------------ |
-| Webhook      | Sends HTTP requests when messages are published | [webhook/](webhook/)     |
-| Rate Limiter | Limits connection and message rates             | [ratelimit/](ratelimit/) |
-| HTTP Auth    | Delegates authentication to an HTTP server      | [auth_http/](auth_http/) |
-
-## Plugin Documentation
-
-For comprehensive documentation on creating and using plugins, see:
-
-- [Plugin Development Guide](plugin-development-guide.md) - Detailed guide on creating plugins
-- [plugins.md](plugins.md) - General information about the plugin system
-
-## Plugin Configuration
-
-Plugins are configured in the main configuration file:
-
-```json
-{
-  "plugins": {
-    "enabled": true,
-    "directory": "./plugins",
-    "autoload": ["webhook", "auth_http"]
-  },
-  "plugin_webhook": {
-    "endpoints": [
-      {
-        "url": "https://example.com/webhook",
-        "topic_filter": "sensors/#",
-        "qos": 1,
-        "method": "POST",
-        "headers": {
-          "Authorization": "Bearer your-token",
-          "Content-Type": "application/json"
-        }
-      }
-    ]
-  },
-  "plugin_auth_http": {
-    "auth_endpoint": "https://auth.example.com/mqtt/auth",
-    "acl_endpoint": "https://auth.example.com/mqtt/acl",
-    "timeout": 5,
-    "cache_expiry": 300
-  },
-  "plugin_ratelimit": {
-    "connection_rate": 10,
-    "publish_rate": 100,
-    "subscribe_rate": 20,
-    "byte_rate": 10240,
-    "window_size": 60
-  }
-}
-```
-
-## Using Plugins
-
-### In Code
+A plugin is Go code that is compiled into the broker. The broker does not load `.so` files.
 
 ```go
-import (
-	"github.com/mstgnz/gomqtt/plugin"
-	"github.com/mstgnz/gomqtt/plugins"
-	"github.com/mstgnz/gomqtt/plugins/webhook"
-)
-
-// Initialize the plugin system
-pluginConfig := plugin.PluginConfig{
-	Enabled:   true,
-	Directory: "./plugins",
-	Autoload:  []string{"webhook", "auth_http"},
-}
-
-registry, err := plugins.InitializePlugins(pluginConfig)
-if err != nil {
-	log.Fatalf("Failed to initialize plugin system: %v", err)
-}
-
-// Use the plugin registry
-registry.TriggerEvent(&plugin.Context{
-	Event:     plugin.EventClientConnect,
-	ClientID:  "client123",
-	Username:  "user",
-	Timestamp: time.Now().Unix(),
-})
-```
-
-### External Plugins
-
-To use external plugins:
-
-1. Build the plugin as a Go plugin (.so file)
-2. Place the .so file in the configured plugins directory
-3. Add the plugin name to the `autoload` list in configuration
-
-## Creating a New Plugin
-
-See the [Plugin Development Guide](plugin-development-guide.md) for detailed instructions on creating new plugins.
-
-Basic steps:
-
-1. Create a package for your plugin
-2. Implement the plugin interface
-3. Register event handlers
-4. Export a `New()` function
-
-Example:
-
-```go
-package myplugin
+package audit
 
 import (
-	"github.com/mstgnz/gomqtt/plugin"
+	"log/slog"
+
+	"github.com/mstgnz/gomqtt/v2/plugin"
 )
 
-type MyPlugin struct {
-	*plugin.BasePlugin
-	// your fields here
-}
+type Plugin struct{ *plugin.BasePlugin }
 
-func NewMyPlugin() *MyPlugin {
-	p := &MyPlugin{
-		BasePlugin: plugin.NewBasePlugin(
-			"my_plugin",
-			"My custom plugin",
-			"1.0.0",
-			"Your Name",
-		),
-	}
-
-	p.RegisterEventHandler(plugin.EventClientConnect, p.handleClientConnect)
+func New() *Plugin {
+	p := &Plugin{plugin.NewBasePlugin("audit", "Logs new clients", "1.0.0", "Your Name")}
+	p.RegisterEventHandler(plugin.EventClientConnect, p.connected)
 	return p
 }
 
-func (p *MyPlugin) handleClientConnect(ctx *plugin.Context) error {
-	// your implementation
+func (p *Plugin) connected(ctx *plugin.Context) error {
+	slog.Info("connected", "client", ctx.ClientID, "user", ctx.Username, "ip", ctx.IP())
 	return nil
-}
-
-// This function is called when loading as an external plugin
-func New() any {
-	return NewMyPlugin()
 }
 ```
 
-## Plugin Examples
+The types are in [package plugin](../plugin/README.md). Add yours to the list in `Start` in [registry.go](registry.go), and its settings to `Config` there. The
+broker calls `Initialize` with the settings at start and `Shutdown` at the end.
 
-Each plugin directory contains example code showing how to use the plugin:
+| Event | When | An error |
+| --- | --- | --- |
+| `EventClientConnect` | after a successful login | refuses the client with return code 5 |
+| `EventMessagePublish` | before a message is delivered, also for wills and the REST API | drops the message. An MQTT client still gets its acknowledgement |
+| `EventSubscribe` | for each topic filter | answers `0x80` for that filter |
+| `EventUnsubscribe`, `EventClientDisconnect` | afterwards | is ignored |
 
-- [webhook/example.go](webhook/example.go)
-- [ratelimit/example.go](ratelimit/example.go)
-- [auth_http/example.go](auth_http/example.go)
-
-## Plugin System Architecture
-
-The plugin system consists of:
-
-- **plugin/plugin.go**: Core plugin interface and registry
-- **plugin/interface.go**: Plugin interface definitions
-- **plugin/manager.go**: Plugin loading and configuration
-- **plugins/registry.go**: Central registry of all available plugins
+- A refusal ends the event: later plugins do not see it. A refused connect also triggers
+  `EventClientDisconnect` for all plugins.
+- Handlers run in the goroutine of the client, many at the same time. Protect shared data, and do
+  slow work in a goroutine of your own.
+- `Context.ConnectionID()` tells two connections of one client apart. It is empty for a message from
+  the REST API.

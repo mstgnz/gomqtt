@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/mstgnz/gomqtt/rate"
+	"github.com/mstgnz/gomqtt/v2/rate"
 )
 
 // Client is one connection. The reader goroutine handles its packets, the writer goroutine is the
@@ -37,9 +37,10 @@ type Client struct {
 	closeOnce    sync.Once
 	writeTimeout time.Duration
 	maxQueue     int
+	sent         *[3]atomic.Uint64 // PUBLISH packets by QoS, shared by all clients
 }
 
-func newClient(conn net.Conn, config Config) *Client {
+func newClient(conn net.Conn, config Config, sent *[3]atomic.Uint64) *Client {
 	c := &Client{
 		conn:         conn,
 		connectedAt:  time.Now().UTC(),
@@ -49,6 +50,7 @@ func newClient(conn net.Conn, config Config) *Client {
 		gone:         make(chan struct{}),
 		writeTimeout: config.WriteTimeout,
 		maxQueue:     config.MaxQueue,
+		sent:         sent,
 	}
 	c.publishLimit, c.subscribeLimit = config.Limits.perClient()
 	c.lastSeen.Store(c.connectedAt.UnixNano())
@@ -86,6 +88,9 @@ func (c *Client) write() {
 		if _, err := c.conn.Write(packet); err != nil {
 			slog.Debug("mqtt write", "client", c.id, "error", err)
 			return
+		}
+		if packet[0]>>4 == PUBLISH {
+			c.sent[packet[0]>>1&3].Add(1) // Encode refuses QoS 3
 		}
 	}
 }

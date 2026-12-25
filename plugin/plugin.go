@@ -17,7 +17,6 @@ const (
 	EventClientConnect    = "client.connect"
 	EventClientDisconnect = "client.disconnect"
 	EventMessagePublish   = "message.publish"
-	EventMessageReceive   = "message.receive"
 	EventSubscribe        = "client.subscribe"
 	EventUnsubscribe      = "client.unsubscribe"
 )
@@ -100,18 +99,25 @@ func (r *PluginRegistry) Unregister(name string) error {
 	return nil
 }
 
-// TriggerEvent runs the handlers of every plugin in registration order. The broker refuses a
-// connect, publish or subscribe when a handler returns an error.
+// TriggerEvent runs the handlers of every plugin in registration order. An error refuses a
+// connect, publish or subscribe, and the handlers after it do not hear of that event.
 func (r *PluginRegistry) TriggerEvent(ctx *Context) []error {
 	var errs []error
 	for _, p := range r.snapshot() {
 		for _, handler := range p.Handlers[ctx.Event] {
 			if err := handler(ctx); err != nil {
 				errs = append(errs, fmt.Errorf("plugin %s error: %w", p.Name, err))
+				if refusable(ctx.Event) {
+					return errs
+				}
 			}
 		}
 	}
 	return errs
+}
+
+func refusable(event string) bool {
+	return event == EventClientConnect || event == EventMessagePublish || event == EventSubscribe
 }
 
 // snapshot lets handlers run without the registry lock, so a handler may change the registry.

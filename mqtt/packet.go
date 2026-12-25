@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/mstgnz/gomqtt/topic"
+	"github.com/mstgnz/gomqtt/v2/topic"
 )
 
 // MQTT packet types as defined in the MQTT 3.1.1 spec
@@ -492,7 +492,7 @@ func encodeRemainingLength(length int) []byte {
 	var result []byte
 
 	for {
-		digit := byte(length % 128)
+		digit := byte(length % 128) //nolint:gosec // below 128
 		length = length / 128
 
 		if length > 0 {

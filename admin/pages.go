@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mstgnz/gomqtt/mqtt"
-	"github.com/mstgnz/gomqtt/storage"
-	"github.com/mstgnz/gomqtt/topic"
+	"github.com/mstgnz/gomqtt/v2/mqtt"
+	"github.com/mstgnz/gomqtt/v2/storage"
+	"github.com/mstgnz/gomqtt/v2/topic"
 )
 
 const (

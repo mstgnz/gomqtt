@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -14,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -22,10 +22,10 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/mstgnz/gomqtt/auth"
-	"github.com/mstgnz/gomqtt/config"
-	"github.com/mstgnz/gomqtt/httpserver"
-	"github.com/mstgnz/gomqtt/mqtt"
+	"github.com/mstgnz/gomqtt/v2/auth"
+	"github.com/mstgnz/gomqtt/v2/config"
+	"github.com/mstgnz/gomqtt/v2/httpserver"
+	"github.com/mstgnz/gomqtt/v2/mqtt"
 )
 
 const waitTimeout = 10 * time.Second
@@ -362,7 +362,8 @@ func TestBrokerWithEverything(t *testing.T) {
 	path, ports := setup(t, func(cfg object) {
 		cfg["database"] = newDatabase(t)
 		cfg["storage"] = object{"enabled": true, "batch_size": 1}
-		cfg["plugins"] = object{"webhook": object{"enabled": true, "endpoints": []object{{"url": receiver.URL, "topic_filter": "#", "enabled": true}}}}
+		cfg["plugins"] = object{"webhook": object{"enabled": true, "endpoints": []object{{"url": receiver.URL, "topic_filter": "#", "enabled": true}}},
+			"dos_protection": object{"enabled": true, "byte_rate": 1000}}
 	})
 
 	password := rand.Text()
@@ -422,6 +423,28 @@ func TestBrokerWithEverything(t *testing.T) {
 		t.Errorf("clients = %s", clients)
 	}
 
+	// The protection drops what is over its limit, and the webhook does not get it.
+	large := dial(t, ports["mqtt"], "large", "root", password, mqtt.ConnAccepted)
+	large.send(mqtt.NewPublishPacket("too/large", make([]byte, 1001), 1, 1, false, false))
+	large.expect(mqtt.PUBACK)
+	api("DELETE", "/api/clients/large", "", http.StatusNoContent)
+	_ = large.SetReadDeadline(time.Now().Add(waitTimeout))
+	if _, err := io.Copy(io.Discard, large); err != nil && errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Error("the client is still connected")
+	}
+	root.send(mqtt.NewPublishPacket("after", nil, 0, 0, false, false))
+	if got := root.expect(mqtt.PUBLISH); got.TopicName != "after" {
+		t.Errorf("a refused message was delivered: %s", got.TopicName)
+	}
+	select {
+	case body := <-webhooks:
+		if !strings.Contains(body, `"after"`) {
+			t.Errorf("webhook = %.200s", body)
+		}
+	case <-time.After(waitTimeout):
+		t.Error("no webhook")
+	}
+
 	// Rights from the API reach the running broker, and a deleted user loses its connection.
 	api("POST", "/api/users", `{"username":"ann","password":"`+password+`"}`, http.StatusCreated)
 	ann := dial(t, ports["mqtt"], "ann-1", "ann", password, mqtt.ConnAccepted)
@@ -449,8 +472,14 @@ func TestBrokerWithEverything(t *testing.T) {
 		t.Errorf("admin login = %d", response.StatusCode)
 	}
 	call(t, "GET", ports["admin"], "/", "", "", http.StatusSeeOther)
-	if body := call(t, "GET", ports["metrics"], "/metrics", "", "", http.StatusOK); !bytes.Contains(body, []byte("gomqtt_system_memory_bytes")) {
-		t.Error("no metrics")
+	metrics := strings.Split(string(call(t, "GET", ports["metrics"], "/metrics", "", "", http.StatusOK)), "\n")
+	for _, want := range []string{
+		"gomqtt_connections_total 4", "gomqtt_auth_failure_total 1", "gomqtt_messages_received_total 3",
+		"gomqtt_message_size_bytes_count 2", "gomqtt_retained_messages 1",
+	} {
+		if !slices.Contains(metrics, want) {
+			t.Errorf("metric %q is missing", want)
+		}
 	}
 
 	stop()
@@ -685,13 +714,5 @@ func TestLogFile(t *testing.T) {
 		t.Error(err)
 	} else {
 		closeLog()
-	}
-}
-
-func TestReadPasswordFromPipe(t *testing.T) {
-	for input, want := range map[string]string{"secret word\n": "secret word", "a\r\nb": "a", "last": "last", "": ""} {
-		if got, err := readPassword(strings.NewReader(input), io.Discard); err != nil || got != want {
-			t.Errorf("readPassword(%q) = %q, %v", input, got, err)
-		}
 	}
 }

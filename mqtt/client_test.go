@@ -3,6 +3,7 @@ package mqtt
 import (
 	"errors"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -14,7 +15,7 @@ func pipeClient(t *testing.T, config Config) (*Client, net.Conn) {
 	t.Helper()
 	config.setDefaults()
 	ours, theirs := net.Pipe()
-	c := newClient(ours, config)
+	c := newClient(ours, config, new([3]atomic.Uint64))
 	c.session = newTestServer(t, config, Services{}).newSession("c", "", false)
 	c.session.attach(c, everything)
 	done := make(chan struct{})

@@ -9,9 +9,9 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/mstgnz/gomqtt/auth"
-	"github.com/mstgnz/gomqtt/storage"
-	"github.com/mstgnz/gomqtt/topic"
+	"github.com/mstgnz/gomqtt/v2/auth"
+	"github.com/mstgnz/gomqtt/v2/storage"
+	"github.com/mstgnz/gomqtt/v2/topic"
 )
 
 func (s *server) handlePublish(w http.ResponseWriter, r *http.Request) {
@@ -66,6 +66,16 @@ func (s *server) handleGetClient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reply(w, http.StatusOK, client)
+}
+
+func (s *server) handleDisconnectClient(w http.ResponseWriter, r *http.Request) {
+	clientID := param(r, "clientID")
+	if !s.Broker.DisconnectClient(clientID) {
+		fail(w, r, http.StatusNotFound, "the client is not connected")
+		return
+	}
+	s.audit(r, "disconnect_client", "client", clientID, nil)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *server) storeAvailable(w http.ResponseWriter, r *http.Request) bool {

@@ -21,8 +21,8 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/mstgnz/gomqtt/plugin"
-	"github.com/mstgnz/gomqtt/proxy"
+	"github.com/mstgnz/gomqtt/v2/plugin"
+	"github.com/mstgnz/gomqtt/v2/proxy"
 )
 
 func TestNewServerRefusesUselessConfig(t *testing.T) {

@@ -12,7 +12,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/mstgnz/gomqtt/plugins/webhook"
+	"github.com/mstgnz/gomqtt/v2/plugins/webhook"
 )
 
 func validConfig() *Config {

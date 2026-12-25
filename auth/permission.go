@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/mstgnz/gomqtt/topic"
+	"github.com/mstgnz/gomqtt/v2/topic"
 )
 
 // AnonymousRole names the role that holds the rights of clients without a username. Without RBAC

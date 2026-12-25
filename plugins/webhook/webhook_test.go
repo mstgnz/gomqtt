@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mstgnz/gomqtt/plugin"
+	"github.com/mstgnz/gomqtt/v2/plugin"
 )
 
 func start(t *testing.T, config *WebhookConfig) *WebhookPlugin {

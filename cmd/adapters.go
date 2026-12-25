@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/mstgnz/gomqtt/auth"
-	"github.com/mstgnz/gomqtt/mqtt"
-	"github.com/mstgnz/gomqtt/storage"
+	"github.com/mstgnz/gomqtt/v2/auth"
+	"github.com/mstgnz/gomqtt/v2/mqtt"
+	"github.com/mstgnz/gomqtt/v2/storage"
 )
 
 // authenticator lets the broker use the auth service.

@@ -119,7 +119,8 @@ panel stay off.
 | `host` | `0.0.0.0` | `127.0.0.1` | `127.0.0.1` |
 | `port` | `8080` | `8081` | `9090` |
 
-`metrics` also has `path` (`/metrics`) and `system_metrics_interval` (`15` seconds).
+`metrics` also has `path` (`/metrics`) and `system_metrics_interval` (`15` seconds). [Metrics](metrics/README.md)
+lists what it serves.
 
 All three speak plain HTTP. Put a TLS proxy in front before you open one to a network. The session
 cookie of the admin panel is `Secure`, so the login works over HTTPS or on localhost only. Each
@@ -207,6 +208,11 @@ Off by default. It sends published messages to the URLs that you list.
 
 An endpoint can also have `headers` and `qos`. `max_concurrent` and `queue_size` limit the work in
 parallel. A full queue drops the delivery and logs it; it never slows the broker down.
+
+## plugins.dos_protection
+
+Off by default. It limits connections, messages and subscriptions per address or client, and bans
+repeat offenders for a while. Its settings are on [its own page](plugins/dos_protection/README.md).
 
 ## logging
 

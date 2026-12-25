@@ -9,18 +9,17 @@ import (
 	"slices"
 	"time"
 
-	"github.com/mstgnz/gomqtt/admin"
-	"github.com/mstgnz/gomqtt/api"
-	"github.com/mstgnz/gomqtt/auth"
-	"github.com/mstgnz/gomqtt/cluster"
-	"github.com/mstgnz/gomqtt/config"
-	"github.com/mstgnz/gomqtt/httpserver"
-	"github.com/mstgnz/gomqtt/metrics"
-	"github.com/mstgnz/gomqtt/mqtt"
-	"github.com/mstgnz/gomqtt/plugin"
-	"github.com/mstgnz/gomqtt/plugins/webhook"
-	"github.com/mstgnz/gomqtt/proxy"
-	"github.com/mstgnz/gomqtt/storage"
+	"github.com/mstgnz/gomqtt/v2/admin"
+	"github.com/mstgnz/gomqtt/v2/api"
+	"github.com/mstgnz/gomqtt/v2/auth"
+	"github.com/mstgnz/gomqtt/v2/cluster"
+	"github.com/mstgnz/gomqtt/v2/config"
+	"github.com/mstgnz/gomqtt/v2/httpserver"
+	"github.com/mstgnz/gomqtt/v2/metrics"
+	"github.com/mstgnz/gomqtt/v2/mqtt"
+	"github.com/mstgnz/gomqtt/v2/plugins"
+	"github.com/mstgnz/gomqtt/v2/proxy"
+	"github.com/mstgnz/gomqtt/v2/storage"
 )
 
 const cleanupTimeout = 10 * time.Minute
@@ -91,14 +90,18 @@ func (b *broker) start(ctx context.Context, cfg *config.Config) error {
 			services.Sessions = mqttStore{store}
 		}
 	}
-	if cfg.Plugins.Webhook.Enabled {
-		registry := plugin.NewPluginRegistry()
-		hook, err := webhook.SetupWebhookPlugin(registry, &cfg.Plugins.Webhook)
-		if err != nil {
-			return fmt.Errorf("webhook: %w", err)
-		}
-		b.onStop(func(context.Context) error { return hook.Shutdown() })
-		services.Events = registry
+	running, err := plugins.Start(cfg.Plugins)
+	if err != nil {
+		return fmt.Errorf("plugins: %w", err)
+	}
+	b.onStop(func(context.Context) error { return running.Stop() })
+	if running.Any() {
+		services.Events = running.Registry
+	}
+	var numbers *metrics.Metrics
+	if cfg.Metrics.Enabled {
+		numbers = metrics.New()
+		services.Observer = numbers
 	}
 
 	settings, err := mqttConfig(cfg)
@@ -129,7 +132,17 @@ func (b *broker) start(ctx context.Context, cfg *config.Config) error {
 	if err := b.mqtt.Start(); err != nil {
 		return err
 	}
-	return b.startHTTP(cfg, settings.TrustedProxies, store, users)
+	if err := b.startHTTP(cfg, settings.TrustedProxies, store, users); err != nil {
+		return err
+	}
+	if numbers == nil {
+		return nil
+	}
+	numbers.Watch(b.mqtt)
+	b.background(func(ctx context.Context) {
+		numbers.CollectSystem(ctx, time.Duration(cfg.Metrics.SystemMetricsInterval)*time.Second)
+	})
+	return b.serve(numbers.NewServer(cfg.Metrics.Addr(), cfg.Metrics.Path))
 }
 
 func openStorage(ctx context.Context, cfg *config.Config) (*storage.Store, error) {
@@ -321,12 +334,6 @@ func (b *broker) startHTTP(cfg *config.Config, proxies proxy.List, store *storag
 		if err := b.serve(b.admin); err != nil {
 			return err
 		}
-	}
-	if cfg.Metrics.Enabled {
-		b.background(func(ctx context.Context) {
-			metrics.CollectSystemMetrics(ctx, time.Duration(cfg.Metrics.SystemMetricsInterval)*time.Second)
-		})
-		return b.serve(metrics.NewServer(cfg.Metrics.Addr(), cfg.Metrics.Path))
 	}
 	return nil
 }

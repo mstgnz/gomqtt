@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/mstgnz/gomqtt/auth"
+	"github.com/mstgnz/gomqtt/v2/auth"
 )
 
 func Example() {

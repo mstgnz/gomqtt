@@ -33,7 +33,10 @@ storage, a REST API and an admin panel.
 - Sessions, retained messages and a message history in PostgreSQL or MySQL
 - REST API with documentation at its root address
 - Admin panel, read-only: clients, messages, audit log and settings
+- Command line client for publishing, users and connected clients
+- Prometheus metrics, with a Grafana dashboard, off by default
 - Webhooks for published messages, off by default
+- Bans for addresses and clients that go over a limit, off by default
 
 ## What does not work yet
 
@@ -41,9 +44,6 @@ storage, a REST API and an admin panel.
 | --- | --- |
 | MQTT 5 | planned. Such clients are refused with return code 1 |
 | Cluster | experimental. A message does not reach subscribers on another node. Run one node |
-| Prometheus broker counters | the endpoint works, most `gomqtt_*` values stay at 0 |
-| CLI | only `config show` works |
-| Plugins `dos_protection`, `ratelimit`, `auth_http`, `transform` and the bridges in `plugins/` | not connected to the broker |
 
 ## Start
 
@@ -65,7 +65,7 @@ MQTT is on port 1883, the API on <http://localhost:8080>, the admin panel on
 - [OAuth2 authentication](auth/oauth2-authentication.md)
 - [Client examples](examples.md)
 - [CLI](cmd/cli/README.md)
-- [Plugins](plugins/plugins.md)
+- [Plugins](plugins/README.md)
 - [Metrics](metrics/README.md)
 - [Cluster](cluster/cluster-setup.md)
 

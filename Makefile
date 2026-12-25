@@ -12,8 +12,9 @@ TEST_MYSQL_PORT    ?= 55982
 TEST_POSTGRES_NAME = gomqtt-test-postgres
 TEST_MYSQL_NAME    = gomqtt-test-mysql
 
-# The packages that .coverage-floor counts. The others are cmd, cluster, metrics and plugins/.
-COVER_PACKAGES = admin api auth config httpserver mqtt plugin proxy rate storage topic
+# The packages that .coverage-floor counts. The others are cmd, prompt and the experimental cluster.
+COVER_PACKAGES = admin api auth config httpserver metrics mqtt plugin plugins plugins/dos_protection \
+	plugins/webhook proxy rate storage topic
 comma := ,
 empty :=
 space := $(empty) $(empty)

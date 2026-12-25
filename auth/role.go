@@ -185,7 +185,7 @@ func (a *Auth) UnassignRole(ctx context.Context, username, role string) error {
 // LoadRolesFromFile creates the roles of the file that do not exist yet. An existing role stays
 // as it is, because it may have been edited through the API.
 func (a *Auth) LoadRolesFromFile(ctx context.Context, path string) error {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // the path is a setting
 	if err != nil {
 		return fmt.Errorf("read roles file: %w", err)
 	}

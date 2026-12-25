@@ -9,21 +9,21 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
-	"github.com/mstgnz/gomqtt/httpserver"
+	"github.com/mstgnz/gomqtt/v2/httpserver"
 )
 
 // NewServer creates the Prometheus endpoint. It has no login, so its address must not be public.
-func NewServer(addr, path string) *httpserver.Server {
-	return httpserver.New("metrics", addr, handler("/"+strings.TrimPrefix(path, "/")))
+func (m *Metrics) NewServer(addr, path string) *httpserver.Server {
+	return httpserver.New("metrics", addr, m.handler("/"+strings.TrimPrefix(path, "/")))
 }
 
-func handler(path string) http.Handler {
+func (m *Metrics) handler(path string) http.Handler {
 	if path == "/" {
 		path = "/metrics"
 	}
 	r := chi.NewRouter()
 	r.Use(httpserver.Middlewares()...)
-	r.Method(http.MethodGet, path, promhttp.Handler())
+	r.Method(http.MethodGet, path, promhttp.HandlerFor(m.registry, promhttp.HandlerOpts{}))
 	r.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))

@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mstgnz/gomqtt/auth"
+	"github.com/mstgnz/gomqtt/v2/auth"
 )
 
 // The tests write to and empty these databases. Use throwaway containers.

@@ -19,8 +19,8 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/mstgnz/gomqtt/proxy"
-	"github.com/mstgnz/gomqtt/rate"
+	"github.com/mstgnz/gomqtt/v2/proxy"
+	"github.com/mstgnz/gomqtt/v2/rate"
 )
 
 const (
@@ -104,6 +104,7 @@ type Server struct {
 	saving   stripes // by client ID: orders the changes of a session and its subscriptions
 	journal  *journal
 	stopped  chan struct{} // closed by Stop
+	counters counters
 
 	sessionMemory *memoryUse
 
@@ -182,7 +183,7 @@ func (s *Server) Start() error {
 		if o.addr == "" {
 			continue
 		}
-		listener, err := net.Listen("tcp", o.addr)
+		listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", o.addr)
 		if err != nil {
 			for _, l := range s.listeners {
 				_ = l.Close()
@@ -443,6 +444,19 @@ func (s *Server) ListClients() []ConnectedClient {
 	return list
 }
 
+// DisconnectClient closes the connection of a client and reports whether it had one. The will is
+// sent, a persistent session stays, and the client may connect again.
+func (s *Server) DisconnectClient(clientID string) bool {
+	s.mu.Lock()
+	c := s.clients[clientID]
+	s.mu.Unlock()
+	if c == nil {
+		return false
+	}
+	c.close("disconnected by an admin")
+	return true
+}
+
 // ClientCount returns the number of connected clients.
 func (s *Server) ClientCount() int {
 	s.mu.Lock()
@@ -468,7 +482,7 @@ func LoadTLSConfig(certFile, keyFile, clientCAFile string) (*tls.Config, error) 
 	if clientCAFile == "" {
 		return config, nil
 	}
-	pem, err := os.ReadFile(clientCAFile)
+	pem, err := os.ReadFile(clientCAFile) //nolint:gosec // the path is a setting
 	if err != nil {
 		return nil, fmt.Errorf("load client CA: %w", err)
 	}

@@ -4,13 +4,13 @@ linters:
   enable:
     - bodyclose
     - errorlint
+    - gosec
+    - noctx
   exclusions:
-    # Not connected to the broker, see "What does not work yet" in the README.
-    paths:
-      - ^plugins/auth_http/
-      - ^plugins/bridge/
-      - ^plugins/ratelimit/
-      - ^plugins/transform/
+    # Tests dial and serve on the loopback address and read files that they wrote.
+    rules:
+      - path: _test\.go$
+        linters: [gosec, noctx]
 
 formatters:
   enable:

@@ -15,9 +15,9 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/mstgnz/gomqtt/auth"
-	"github.com/mstgnz/gomqtt/mqtt"
-	"github.com/mstgnz/gomqtt/storage"
+	"github.com/mstgnz/gomqtt/v2/auth"
+	"github.com/mstgnz/gomqtt/v2/mqtt"
+	"github.com/mstgnz/gomqtt/v2/storage"
 )
 
 type fakeBroker struct {
@@ -36,6 +36,8 @@ func (f *fakeBroker) PublishMessage(publisherID, topic string, payload []byte, q
 func (f *fakeBroker) ListClients() []mqtt.ConnectedClient {
 	return []mqtt.ConnectedClient{{ID: "c1"}}
 }
+
+func (f *fakeBroker) DisconnectClient(id string) bool { return id == "dev/1" }
 
 type fakeStore struct {
 	messageQuery storage.MessageQuery
@@ -148,6 +150,7 @@ var expectedAccess = map[string]access{
 	"GET /api/audit":        adminOnly,
 
 	"GET /api/clients/{clientID}":                     adminOnly,
+	"DELETE /api/clients/{clientID}":                  adminOnly,
 	"GET /api/history/topics/*":                       adminOnly,
 	"GET /api/history/clients/{clientID}":             adminOnly,
 	"GET /api/users/{username}":                       selfOrAdm,
@@ -370,6 +373,18 @@ func TestRoles(t *testing.T) {
 	}
 	if want := []string{"create_role", "assign_role", "update_role", "remove_role", "delete_role"}; !slices.Equal(actions, want) {
 		t.Errorf("audit = %v, want %v", actions, want)
+	}
+}
+
+func TestDisconnectClient(t *testing.T) {
+	a := newAPI(t)
+	a.want(http.StatusNotFound, "root", "DELETE", "/api/clients/x", "")
+	if len(a.store.audit) != 0 {
+		t.Errorf("audit = %+v", a.store.audit)
+	}
+	a.want(http.StatusNoContent, "root", "DELETE", "/api/clients/dev%2F1", "")
+	if len(a.store.audit) != 1 || a.store.audit[0].ActionType != "disconnect_client" || a.store.audit[0].EntityID != "dev/1" {
+		t.Errorf("audit = %+v", a.store.audit)
 	}
 }
 

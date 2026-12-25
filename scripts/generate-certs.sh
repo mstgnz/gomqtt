@@ -1,9 +1,9 @@
 #!/bin/bash
 # Script to generate self-signed certificates for GoMQTT
+set -euo pipefail
 
 # Create directories if they don't exist
 mkdir -p certs
-mkdir -p haproxy/certs
 
 # Generate CA key and certificate
 echo "Generating CA key and certificate..."
@@ -29,7 +29,6 @@ DNS.1 = localhost
 DNS.2 = gomqtt-node1
 DNS.3 = gomqtt-node2
 DNS.4 = gomqtt-node3
-DNS.5 = haproxy
 IP.1 = 127.0.0.1
 EOF
 
@@ -37,10 +36,6 @@ EOF
 echo "Signing server certificate with our CA..."
 openssl x509 -req -in certs/server.csr -CA certs/ca.crt -CAkey certs/ca.key \
   -CAcreateserial -out certs/server.crt -days 3650 -sha256 -extfile certs/server.ext
-
-# Create PEM file for HAProxy (combines cert and key)
-echo "Creating PEM file for HAProxy..."
-cat certs/server.crt certs/server.key > haproxy/certs/server.pem
 
 # Verify the certificates
 echo "Verifying certificates..."
@@ -50,7 +45,3 @@ echo "Certificate generation complete!"
 echo "Server cert: certs/server.crt"
 echo "Server key: certs/server.key"
 echo "CA cert: certs/ca.crt"
-echo "HAProxy PEM: haproxy/certs/server.pem"
-
-# Make the script executable
-chmod +x scripts/generate-certs.sh 

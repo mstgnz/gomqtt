@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mstgnz/gomqtt/topic"
+	"github.com/mstgnz/gomqtt/v2/topic"
 )
 
 const (

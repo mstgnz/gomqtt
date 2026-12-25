@@ -57,7 +57,7 @@ func New(name, addr string, handler http.Handler) *Server {
 
 // Start opens the port and returns. An error means that the port cannot be used.
 func (s *Server) Start() error {
-	listener, err := net.Listen("tcp", s.http.Addr)
+	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", s.http.Addr)
 	if err != nil {
 		return fmt.Errorf("%s: listen: %w", s.name, err)
 	}

@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mstgnz/gomqtt/cluster"
-	"github.com/mstgnz/gomqtt/mqtt"
+	"github.com/mstgnz/gomqtt/v2/cluster"
+	"github.com/mstgnz/gomqtt/v2/mqtt"
 )
 
 // TestClusterSharesRetainedMessages runs two brokers with real cluster nodes between them.
