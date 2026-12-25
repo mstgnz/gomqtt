@@ -3,6 +3,8 @@ package mqtt
 import (
 	"errors"
 	"io"
+	"net"
+	"os"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -30,7 +32,7 @@ func (w *webSocketConn) Read(b []byte) (int, error) {
 				if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
 					return 0, io.EOF
 				}
-				return 0, err
+				return 0, readError(err)
 			}
 			if kind != websocket.BinaryMessage { // MQTT-6.0.0-1
 				return 0, errNotBinary
@@ -44,8 +46,16 @@ func (w *webSocketConn) Read(b []byte) (int, error) {
 				continue
 			}
 		}
-		return n, err
+		return n, readError(err)
 	}
+}
+
+// readError gives a timeout the error that any net.Conn returns. gorilla hides it in a type of its own.
+func readError(err error) error {
+	if e, ok := errors.AsType[net.Error](err); ok && e.Timeout() {
+		return os.ErrDeadlineExceeded
+	}
+	return err
 }
 
 func (w *webSocketConn) Write(b []byte) (int, error) {

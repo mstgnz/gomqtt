@@ -136,8 +136,10 @@ func (s *session) enqueue(m Message, live bool) {
 		limit = s.maxMessages
 	} else if e.live = live; e.live {
 		if s.live >= s.client.maxQueue {
-			slog.Warn("client is too slow, connection closed", "client", s.id)
-			s.client.close(ReasonQuotaExceeded, "queue full")
+			if !s.client.isClosed() { // an MQTT 5 client stays until it has read why, or goodbyeTime is over
+				slog.Warn("client is too slow, connection closed", "client", s.id)
+				s.client.close(ReasonQuotaExceeded, "queue full")
+			}
 			limit = s.maxMessages // a persistent session keeps the messages until the client is back
 		}
 		s.live++

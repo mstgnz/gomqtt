@@ -228,8 +228,10 @@ func (c *Client) sendPublish(packet []byte) {
 	select {
 	case c.publishes <- packet:
 	default: // only a client that acknowledges messages before it gets them comes here
-		slog.Warn("acknowledgement without a message, connection closed", "client", c.id)
-		c.close(ReasonProtocolError, "early acknowledgement")
+		if !c.isClosed() {
+			slog.Warn("acknowledgement without a message, connection closed", "client", c.id)
+			c.close(ReasonProtocolError, "early acknowledgement")
+		}
 	}
 }
 

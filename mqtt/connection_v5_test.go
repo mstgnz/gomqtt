@@ -3,10 +3,13 @@ package mqtt
 import (
 	"context"
 	"errors"
+	"log"
+	"log/slog"
 	"math"
-	"net/http"
+	"net"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,6 +46,20 @@ func loginV5(t testing.TB, s *Server, p *Packet) (*testClient, *Packet) {
 		t.Fatalf("CONNACK code %#x", ack.ReturnCode)
 	}
 	return c, ack
+}
+
+// loginWebSocketV5 needs a server with a WebSocket listener.
+func loginWebSocketV5(t *testing.T, s *Server, p *Packet) *testClient {
+	t.Helper()
+	conn, _, err := websocket.DefaultDialer.Dial("ws://"+s.Addrs()[1].String()+"/mqtt", nil) //nolint:bodyclose // Dial has read it
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	c := &testClient{t: t, Conn: &webSocketConn{Conn: conn}, version: protocolLevel5}
+	c.send(p)
+	c.expectCode(CONNACK, ReasonSuccess)
+	return c
 }
 
 func (c *testClient) expectDisconnect(code byte) {
@@ -238,9 +255,18 @@ func TestErrorsEndTheConnectionV5(t *testing.T) {
 }
 
 func TestKeepAliveV5(t *testing.T) {
-	s := startServer(t, Config{}, Services{})
-	c, _ := loginV5(t, s, connectV5("quiet", true, func(p *Packet) { p.KeepAlive = 1 }))
-	c.expectDisconnect(ReasonKeepAliveTimeout) // MQTT-3.1.2-22
+	s := startServer(t, Config{WSAddr: "127.0.0.1:0"}, Services{})
+	keepAlive := func(p *Packet) { p.KeepAlive = 1 }
+	tcp, _ := loginV5(t, s, connectV5("tcp", true, keepAlive))
+	ws := loginWebSocketV5(t, s, connectV5("ws", true, keepAlive))
+	half := loginWebSocketV5(t, s, connectV5("half", true, keepAlive))
+	frame := []byte{0x82, 0x82, 0, 0, 0, 0, 0xC0} // announces two bytes and has one
+	if _, err := half.Conn.(*webSocketConn).NetConn().Write(frame); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []*testClient{tcp, ws, half} {
+		c.expectDisconnect(ReasonKeepAliveTimeout) // MQTT-3.1.2-22
+	}
 }
 
 func TestTopicAlias(t *testing.T) {
@@ -608,6 +634,66 @@ func TestSlowClientV5(t *testing.T) {
 	c.expectDisconnect(ReasonQuotaExceeded)
 }
 
+// logCounter counts the records with one message and drops all records.
+type logCounter struct {
+	slog.Handler
+	message string
+	count   atomic.Int64
+}
+
+func (l *logCounter) Enabled(context.Context, slog.Level) bool { return true }
+
+func (l *logCounter) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == l.message {
+		l.count.Add(1)
+	}
+	return nil
+}
+
+func countLogs(t *testing.T, message string) *logCounter {
+	t.Helper()
+	counter := &logCounter{Handler: slog.DiscardHandler, message: message}
+	before, writer, flags := slog.Default(), log.Writer(), log.Flags()
+	slog.SetDefault(slog.New(counter)) // it also redirects package log
+	t.Cleanup(func() {
+		slog.SetDefault(before)
+		log.SetOutput(writer)
+		log.SetFlags(flags)
+	})
+	return counter
+}
+
+// The session keeps its client until the goodbye is over. Messages that come before that are kept,
+// and they do not fill the log.
+func TestSlowClientIsLoggedOnce(t *testing.T) {
+	s := newTestServer(t, Config{MaxQueue: 1}, Services{})
+	conn, peer := net.Pipe()
+	defer func() { _, _ = conn.Close(), peer.Close() }()
+	c := newClient(conn, s.config, &s.counters.sent)
+	c.version, c.window = protocolLevel5, 0
+	sess := s.newSession("slow", "", true)
+	sess.client = c
+	logs := countLogs(t, "client is too slow, connection closed")
+	for range 100 {
+		sess.deliver(Message{Topic: "t", QoS: QoS1})
+	}
+	if n := logs.count.Load(); n != 1 {
+		t.Errorf("%d warnings, want 1", n)
+	}
+	if !c.isClosed() || c.goodbye != ReasonQuotaExceeded || len(sess.queue) != 100 {
+		t.Errorf("closed %v with code %#x, %d messages kept", c.isClosed(), c.goodbye, len(sess.queue))
+	}
+
+	early := newClient(conn, s.config, &s.counters.sent)
+	logs = countLogs(t, "acknowledgement without a message, connection closed")
+	for range maxInflight + 10 { // no writer takes them
+		early.sendPublish(nil)
+	}
+	if n := logs.count.Load(); n != 1 || !early.isClosed() {
+		t.Errorf("%d warnings, want 1, closed %v", n, early.isClosed())
+	}
+}
+
 // A client that neither reads nor closes must not hold up the next one or the end of the broker.
 func TestBlockedClientV5(t *testing.T) {
 	block := func(s *Server) {
@@ -642,15 +728,7 @@ func TestBlockedClientV5(t *testing.T) {
 func TestStopV5(t *testing.T) {
 	s := startServer(t, Config{WSAddr: "127.0.0.1:0"}, Services{})
 	tcp, _ := loginV5(t, s, connectV5("tcp", true))
-	conn, response, err := websocket.DefaultDialer.Dial("ws://"+s.Addrs()[1].String()+"/mqtt", http.Header{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = response.Body.Close() }()
-	ws := &testClient{t: t, Conn: &webSocketConn{Conn: conn}, version: protocolLevel5}
-	defer func() { _ = ws.Close() }()
-	ws.send(connectV5("ws", true))
-	ws.expectCode(CONNACK, ReasonSuccess)
+	ws := loginWebSocketV5(t, s, connectV5("ws", true))
 
 	stopped := make(chan error, 1)
 	go func() {
