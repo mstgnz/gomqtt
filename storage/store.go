@@ -39,6 +39,7 @@ type dialect struct {
 	upsert          func(keys, columns []string) string
 	violation       func(error) constraint
 	refused         func(error) bool // the data is not acceptable, a retry cannot help
+	alreadyDone     func(error) bool // an interrupted migration has run this statement before
 	lock, unlock    func(context.Context, *sql.Conn) error
 }
 
@@ -161,11 +162,12 @@ func (s *Store) StoreMessages(ctx context.Context, messages []Message) error {
 	return nil
 }
 
-func notNil(payload []byte) []byte {
-	if payload == nil {
+// notNil returns empty bytes for nil, which the drivers would store as NULL.
+func notNil(b []byte) []byte {
+	if b == nil {
 		return []byte{}
 	}
-	return payload
+	return b
 }
 
 // GetMessages returns one page of the history.
@@ -254,10 +256,11 @@ func topicHash(name string) []byte {
 
 // SaveRetained stores the retained message of its topic and replaces the earlier one.
 func (s *Store) SaveRetained(ctx context.Context, m Message) error {
-	columns := []string{"payload", "qos", "client_id", "published_at"}
-	_, err := s.exec(ctx, s.db, "INSERT INTO gomqtt_retained (topic_hash, topic, payload, qos, client_id, published_at) VALUES (?, ?, ?, ?, ?, ?)"+
+	columns := []string{"payload", "qos", "client_id", "published_at", "properties", "valid_until"}
+	_, err := s.exec(ctx, s.db, `INSERT INTO gomqtt_retained
+		(topic_hash, topic, payload, qos, client_id, published_at, properties, valid_until) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`+
 		s.dialect.upsert([]string{"topic_hash"}, columns),
-		topicHash(m.Topic), m.Topic, notNil(m.Payload), int(m.QoS), m.ClientID, m.Timestamp.UTC())
+		topicHash(m.Topic), m.Topic, notNil(m.Payload), int(m.QoS), m.ClientID, m.Timestamp.UTC(), notNil(m.Properties), timeOrNull(m.ValidUntil))
 	if err != nil {
 		return fmt.Errorf("save retained message: %w", err)
 	}
@@ -274,13 +277,13 @@ func (s *Store) DeleteRetained(ctx context.Context, name string) error {
 
 // ListRetained returns every retained message.
 func (s *Store) ListRetained(ctx context.Context) ([]Message, error) {
-	rows, err := s.query(ctx, s.db, "SELECT topic, payload, qos, client_id, published_at FROM gomqtt_retained")
+	rows, err := s.query(ctx, s.db, "SELECT topic, payload, qos, client_id, published_at, properties, valid_until FROM gomqtt_retained")
 	if err != nil {
 		return nil, fmt.Errorf("list retained messages: %w", err)
 	}
 	messages, err := collect(rows, func(m *Message) []any {
 		m.Retained = true
-		return []any{&m.Topic, &m.Payload, &m.QoS, &m.ClientID, &m.Timestamp}
+		return []any{&m.Topic, &m.Payload, &m.QoS, &m.ClientID, &m.Timestamp, &m.Properties, nullTime{&m.ValidUntil}}
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list retained messages: %w", err)

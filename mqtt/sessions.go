@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"runtime/debug"
 	"time"
 )
 
 const (
 	maxSubscriptions = 1000        // per client
-	expiryInterval   = time.Minute // between two searches for expired sessions
+	expiryInterval   = time.Second // between two searches for what is due or over
+	expiryRetry      = time.Minute // pause after the store failed
+	maxSending       = 64          // delayed wills that are sent at the same time
 )
 
 // Sessions limits what the broker keeps for clients that are away.
@@ -91,8 +94,11 @@ func (s *Server) release(c *Client) {
 	close(c.gone)
 }
 
-// openSession finds or creates the session of a client that owns its ID.
+// openSession finds or creates the session of a client that owns its ID. A session that ends here
+// sends its waiting will, and so does one whose will was due before the client came back.
 func (s *Server) openSession(c *Client, clean bool) (present bool, err error) {
+	var will *Will
+	defer func() { s.sendWill(will) }() // after unlock, before the client can publish
 	unlock := s.saving.lock(c.id)
 	defer unlock()
 	unavailable := func(what string, err error) error {
@@ -100,8 +106,8 @@ func (s *Server) openSession(c *Client, clean bool) (present bool, err error) {
 		return refusal{ConnRefusedServerUnavailable, what}
 	}
 	sess := s.sessionOf(c.id)
-	if sess != nil && (clean || sess.expired(time.Now(), s.config.Sessions.Expiry)) {
-		if err := s.endSession(sess, false); err != nil {
+	if sess != nil && (clean || sess.expired(time.Now())) {
+		if will, err = s.endSession(sess, false); err != nil {
 			return false, unavailable("session not deleted", err)
 		}
 		sess = nil
@@ -109,23 +115,25 @@ func (s *Server) openSession(c *Client, clean bool) (present bool, err error) {
 	if sess != nil {
 		if sess.journal != nil {
 			if err := s.store(func(ctx context.Context) error {
-				return s.services.Sessions.SaveDisconnect(ctx, c.id, time.Time{})
+				return s.services.Sessions.UpdateSession(ctx, SessionState{ClientID: c.id, Username: c.user, Expiry: c.expiry})
 			}); err != nil {
+				sess.markStale() // after a timeout the store may have the change
 				return false, unavailable("session not opened", err)
 			}
 		}
+		will = sess.takeDueWill(time.Now())
 		c.session = sess
 		sess.attach(c, s.mayRead(sess))
 		return true, nil
 	}
 
-	sess = s.newSession(c.id, c.user, !clean)
+	sess = s.newSession(c.id, c.user, c.expiry == nil || *c.expiry > 0)
 	if !s.addSession(sess) { // before the store, so that RemoveUser finds it
 		return false, refusal{ConnRefusedServerUnavailable, "too many persistent sessions"}
 	}
 	if sess.journal != nil {
 		if err := s.store(func(ctx context.Context) error {
-			return s.services.Sessions.CreateSession(ctx, SessionState{ClientID: c.id, Username: c.user, CreatedAt: time.Now().UTC()})
+			return s.services.Sessions.CreateSession(ctx, SessionState{ClientID: c.id, Username: c.user, CreatedAt: time.Now().UTC(), Expiry: c.expiry})
 		}); err != nil {
 			s.dropSession(sess)
 			return false, unavailable("session not created", err)
@@ -136,20 +144,67 @@ func (s *Server) openSession(c *Client, clean bool) (present bool, err error) {
 	return false, nil
 }
 
-// closeSession takes the connection away from its session, which stays or ends.
-func (s *Server) closeSession(c *Client) {
+// closeSession takes the connection away from its session, which stays or ends. It returns the will
+// when it has to go out now. A will with a delay stays with the session.
+func (s *Server) closeSession(c *Client, will *Will) *Will {
 	unlock := s.saving.lock(c.id)
 	defer unlock()
-	now := time.Now().UTC()
+	at := time.Now().UTC()
+	var later *Will
+	if will != nil && will.Delay > 0 {
+		delayed := *will
+		delayed.DueAt = at.Add(will.Delay)
+		later = &delayed
+	}
 	var err error
-	if !c.session.detach(now) {
-		err = s.endSession(c.session, true)
-	} else if c.session.journal != nil {
-		err = s.store(func(ctx context.Context) error { return s.services.Sessions.SaveDisconnect(ctx, c.id, now) })
+	if !c.session.detach(at, later) {
+		_, err = s.endSession(c.session, true)
+	} else {
+		if c.session.journal != nil {
+			err = s.updateSession(c.session)
+		}
+		if later != nil {
+			will = nil
+		}
 	}
 	if err != nil {
-		slog.Error("end of the connection not stored", "client", c.id, "error", err)
+		slog.Error("end of the connection not stored yet", "client", c.id, "error", err)
 	}
+	return will
+}
+
+// updateSession stores the current state of a session. It needs the lock of the client ID in saving.
+// After an error expireSessions and Stop try it again.
+func (s *Server) updateSession(sess *session) error {
+	state := sess.stateToStore()
+	err := s.store(func(ctx context.Context) error { return s.services.Sessions.UpdateSession(ctx, state) })
+	if err != nil {
+		sess.markStale()
+	}
+	return err
+}
+
+// storeStale writes what an earlier store error or a pause has left. Stop calls it when no
+// connection and no timer runs any more, so that a will that was sent does not go out again.
+func (s *Server) storeStale() {
+	for _, sess := range s.allSessions() {
+		if !sess.isStale() {
+			continue
+		}
+		if err := s.storeStaleSession(sess); err != nil {
+			slog.Error("sessions are out of date in the store", "client", sess.id, "error", err)
+			return
+		}
+	}
+}
+
+func (s *Server) storeStaleSession(sess *session) error {
+	unlock := s.saving.lock(sess.id)
+	defer unlock()
+	if s.sessionOf(sess.id) != sess || !sess.isStale() {
+		return nil
+	}
+	return s.updateSession(sess)
 }
 
 func (s *Server) store(call func(ctx context.Context) error) error {
@@ -177,8 +232,8 @@ func (s *Server) addSession(sess *session) bool {
 	return true
 }
 
-// dropSession removes the session from memory.
-func (s *Server) dropSession(sess *session) {
+// dropSession removes the session from memory and returns its waiting will.
+func (s *Server) dropSession(sess *session) *Will {
 	s.mu.Lock()
 	if s.sessions[sess.id] == sess {
 		delete(s.sessions, sess.id)
@@ -187,20 +242,21 @@ func (s *Server) dropSession(sess *session) {
 		}
 	}
 	s.mu.Unlock()
-	sess.end()
+	will := sess.end()
 	for _, filter := range s.subs.filtersOf(sess) {
 		s.removeSubscription(sess, filter)
 	}
+	return will
 }
 
 // endSession needs the lock of the client ID in saving. Without force the session stays when the
-// store fails.
-func (s *Server) endSession(sess *session, force bool) error {
+// store fails. The caller sends the returned will, but not while it holds the lock.
+func (s *Server) endSession(sess *session, force bool) (will *Will, err error) {
 	if sess.journal == nil {
-		s.dropSession(sess)
-		return nil
+		return s.dropSession(sess), nil
 	}
-	return sess.journal.endSession(sess.id, force, func() { s.dropSession(sess) })
+	err = sess.journal.endSession(sess.id, force, func() { will = s.dropSession(sess) })
+	return will, err
 }
 
 func (s *Server) allSessions() []*session {
@@ -213,36 +269,99 @@ func (s *Server) allSessions() []*session {
 	return list
 }
 
-func (s *Server) expireSessions(now time.Time) {
+// sendDueWills does not wait for the store: each will has its own goroutine, because a retained one
+// is stored, and no lock is taken that is held during a store call. expireSessions removes the
+// wills from the store. After a kill in between, a will can go out a second time.
+func (s *Server) sendDueWills(now time.Time) {
 	for _, sess := range s.allSessions() {
-		if s.stopping() {
-			return
-		}
-		if !sess.expired(now, s.config.Sessions.Expiry) {
+		if !sess.hasDueWill(now) {
 			continue
 		}
-		if err := s.expireSession(sess, now); err != nil {
-			slog.Error("expired session not deleted, trying again later", "client", sess.id, "error", err)
+		select {
+		case s.sending <- struct{}{}:
+		case <-s.stopped:
 			return
 		}
+		s.wg.Go(func() { // the caller is counted in wg, so Stop still waits
+			defer func() { <-s.sending }()
+			s.sendWill(sess.takeDueWill(now))
+		})
 	}
+}
+
+// sendWill is publishWill for callers that a panic of a plugin must not stop.
+func (s *Server) sendWill(will *Will) {
+	defer logPanic("will message lost")
+	s.publishWill(will)
+}
+
+// logPanic ends a panic. Use it with defer only.
+func logPanic(what string) {
+	if r := recover(); r != nil {
+		slog.Error(what, "panic", r, "stack", string(debug.Stack()))
+	}
+}
+
+// expireSessions ends the sessions whose time is over and brings the store up to date. It returns
+// false when the store failed. The rest then waits for the next call.
+func (s *Server) expireSessions(now time.Time) bool {
+	for _, sess := range s.allSessions() {
+		if s.stopping() {
+			return true
+		}
+		var err error
+		if sess.expired(now) {
+			err = s.expireSession(sess, now)
+		} else if sess.isStale() {
+			err = s.storeStaleSession(sess)
+		}
+		if err != nil {
+			slog.Error("expired or changed session not stored, trying again later", "client", sess.id, "error", err)
+			return false
+		}
+	}
+	return true
 }
 
 // expireSession checks again under the lock: the client may have been back in the meantime.
-func (s *Server) expireSession(sess *session, now time.Time) error {
+func (s *Server) expireSession(sess *session, now time.Time) (err error) {
+	var will *Will
+	defer func() { s.sendWill(will) }() // after unlock
 	unlock := s.saving.lock(sess.id)
 	defer unlock()
-	if s.sessionOf(sess.id) != sess || !sess.expired(now, s.config.Sessions.Expiry) {
-		return nil
+	if s.sessionOf(sess.id) == sess && sess.expired(now) {
+		will, err = s.endSession(sess, false)
 	}
-	return s.endSession(sess, false)
+	return err
 }
 
+// runWills has its own goroutine, so that a store that hangs in runExpiry does not hold up a will.
+func (s *Server) runWills() { s.everySecond(s.sendDueWills) }
+
+// runExpiry ends in time what does not last: messages, retained messages and sessions.
 func (s *Server) runExpiry() {
+	var retryAt time.Time
+	s.everySecond(func(now time.Time) {
+		for _, sess := range s.allSessions() {
+			sess.dropExpired(now)
+		}
+		if now.Before(retryAt) {
+			return
+		}
+		if !s.dropExpiredRetained(now) || !s.expireSessions(now) {
+			retryAt = now.Add(expiryRetry)
+		}
+	})
+}
+
+func (s *Server) everySecond(step func(now time.Time)) {
 	ticker := time.NewTicker(expiryInterval)
 	defer ticker.Stop()
 	for {
-		s.expireSessions(time.Now())
+		func() {
+			defer logPanic("mqtt timer panic")
+			step(time.Now())
+		}()
 		select {
 		case <-ticker.C:
 		case <-s.stopped:
@@ -258,15 +377,14 @@ func (s *Server) RestoreSessions(stored []StoredSession) error {
 	}
 	for _, st := range stored {
 		sess := s.newSession(st.ClientID, st.Username, true)
-		sess.disconnectedAt = st.DisconnectedAt
 		s.mu.Lock()
 		s.sessions[sess.id] = sess // also over the limit: these sessions were accepted before
 		s.persistent++
 		s.mu.Unlock()
 		for _, sub := range st.Subscriptions {
-			s.subs.add(sess, sub.Filter, sub.QoS)
+			s.subs.add(sess, sub)
 		}
-		sess.load(st.Messages)
+		sess.load(st)
 	}
 	s.RecheckUser("") // rights may have changed while the broker was off
 	return nil
@@ -310,7 +428,7 @@ func (s *Server) RemoveUser(user string) {
 }
 
 // discardSession needs the lock of the client ID, because closeSession decides under it whether
-// the session stays.
+// the session stays. The deleted user has no right to publish any more, so a waiting will is lost.
 func (s *Server) discardSession(sess *session) error {
 	unlock := s.saving.lock(sess.id)
 	defer unlock()
@@ -321,5 +439,6 @@ func (s *Server) discardSession(sess *session) error {
 		c.close("the user was deleted") // its reader ends the session
 		return nil
 	}
-	return s.endSession(sess, true)
+	_, err := s.endSession(sess, true)
+	return err
 }

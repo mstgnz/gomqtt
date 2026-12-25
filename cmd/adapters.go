@@ -29,6 +29,7 @@ func toStorage(m mqtt.Message) storage.Message {
 	return storage.Message{
 		Topic: m.Topic, Payload: m.Payload, QoS: m.QoS, Retained: m.Retain,
 		ClientID: m.ClientID, Timestamp: m.Timestamp, ExpiresAt: m.ExpiresAt,
+		Properties: m.Properties, ValidUntil: m.ValidUntil,
 	}
 }
 
@@ -36,7 +37,30 @@ func fromStorage(m storage.Message) mqtt.Message {
 	return mqtt.Message{
 		Topic: m.Topic, Payload: m.Payload, QoS: m.QoS, Retain: m.Retained,
 		ClientID: m.ClientID, Timestamp: m.Timestamp, ExpiresAt: m.ExpiresAt,
+		Properties: m.Properties, ValidUntil: m.ValidUntil,
 	}
+}
+
+func sessionToStorage(state mqtt.SessionState) storage.Session {
+	session := storage.Session{
+		ClientID: state.ClientID, Username: state.Username, CreatedAt: state.CreatedAt,
+		DisconnectedAt: state.DisconnectedAt, Expiry: state.Expiry,
+	}
+	if will := state.Will; will != nil {
+		session.Will = &storage.Will{Message: toStorage(will.Message), MessageExpiry: will.MessageExpiry, DueAt: will.DueAt}
+	}
+	return session
+}
+
+func sessionFromStorage(session storage.Session) mqtt.SessionState {
+	state := mqtt.SessionState{
+		ClientID: session.ClientID, Username: session.Username, CreatedAt: session.CreatedAt,
+		DisconnectedAt: session.DisconnectedAt, Expiry: session.Expiry,
+	}
+	if will := session.Will; will != nil {
+		state.Will = &mqtt.Will{Message: fromStorage(will.Message), MessageExpiry: will.MessageExpiry, DueAt: will.DueAt}
+	}
+	return state
 }
 
 func (s mqttStore) StoreMessages(ctx context.Context, messages []mqtt.Message) error {
@@ -56,13 +80,11 @@ func (s mqttStore) DeleteRetained(ctx context.Context, topic string) error {
 }
 
 func (s mqttStore) CreateSession(ctx context.Context, state mqtt.SessionState) error {
-	return s.store.CreateSession(ctx, storage.Session{
-		ClientID: state.ClientID, Username: state.Username, CreatedAt: state.CreatedAt, DisconnectedAt: state.DisconnectedAt,
-	})
+	return s.store.CreateSession(ctx, sessionToStorage(state))
 }
 
-func (s mqttStore) SaveDisconnect(ctx context.Context, clientID string, at time.Time) error {
-	return s.store.SaveDisconnect(ctx, clientID, at)
+func (s mqttStore) UpdateSession(ctx context.Context, state mqtt.SessionState) error {
+	return s.store.UpdateSession(ctx, sessionToStorage(state))
 }
 
 func (s mqttStore) DeleteSession(ctx context.Context, clientID string) error {
@@ -107,9 +129,7 @@ func (s mqttStore) sessions(ctx context.Context) ([]mqtt.StoredSession, error) {
 	}
 	sessions := make([]mqtt.StoredSession, len(rows))
 	for i, row := range rows {
-		stored := mqtt.StoredSession{SessionState: mqtt.SessionState{
-			ClientID: row.ClientID, Username: row.Username, CreatedAt: row.CreatedAt, DisconnectedAt: row.DisconnectedAt,
-		}}
+		stored := mqtt.StoredSession{SessionState: sessionFromStorage(row)}
 		for _, sub := range row.Subscriptions {
 			stored.Subscriptions = append(stored.Subscriptions, mqtt.Subscription(sub))
 		}

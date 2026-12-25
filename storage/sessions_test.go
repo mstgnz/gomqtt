@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -41,23 +42,28 @@ func TestSessions(t *testing.T) {
 		}
 
 		long := strings.Repeat("x", 60_000)
-		many := []Subscription{{"a/#", 1}, {"A/#", 0}, {long, 2}}
+		many := []Subscription{{Filter: "a/#", QoS: 1, NoLocal: true, ID: 1}, {Filter: "A/#"}, {Filter: long, QoS: 2, NoLocal: true, ID: 268_435_455}}
 		for i := range insertChunk {
-			many = append(many, Subscription{"n/" + strings.Repeat("i", i), 0})
+			many = append(many, Subscription{Filter: "n/" + strings.Repeat("i", i)})
 		}
 		must(t, s.ChangeSubscriptions(ctx, "c", many, nil))
-		must(t, s.ChangeSubscriptions(ctx, "c", []Subscription{{"a/#", 2}}, []string{"A/#", "missing"}))
-		if s.ChangeSubscriptions(ctx, "none", []Subscription{{"a", 0}}, nil) == nil {
+		must(t, s.ChangeSubscriptions(ctx, "c", []Subscription{{Filter: "a/#", QoS: 2, RetainAsPublished: true}}, []string{"A/#", "missing"}))
+		if s.ChangeSubscriptions(ctx, "none", []Subscription{{Filter: "a"}}, nil) == nil {
 			t.Error("a subscription without a session")
 		}
-		if s.ChangeSubscriptions(ctx, "c", []Subscription{{"bad", 3}}, []string{long}) == nil {
-			t.Error("QoS 3 accepted")
+		for _, bad := range []Subscription{{Filter: "bad", QoS: 3}, {Filter: "bad", ID: 268_435_456}} {
+			if s.ChangeSubscriptions(ctx, "c", []Subscription{bad}, []string{long}) == nil {
+				t.Errorf("%+v accepted", bad)
+			}
 		}
 
 		incoming := sessionMessage("c", 3, "incoming", 65535, "in")
 		incoming.Message.QoS, incoming.Message.Retained = 2, true
+		incoming.Message.Properties, incoming.Message.ValidUntil = []byte{3, 0, 0xff}, at.Add(time.Minute)
+		one := sessionMessage("c", 1, "queued", 0, "one")
+		one.Message.Properties, one.Message.ValidUntil = []byte{1, 1}, at.Add(time.Minute) // the release removes them
 		must(t, s.ChangeSessionMessages(ctx, []SessionMessage{
-			sessionMessage("c", 2, "queued", 0, "two"), sessionMessage("c", 1, "queued", 0, "one"), incoming,
+			sessionMessage("c", 2, "queued", 0, "two"), one, incoming,
 			sessionMessage("gone", 1, "queued", 0, "no session"),
 		}, nil))
 		released := sessionMessage("c", 1, "released", 7, "")
@@ -72,7 +78,7 @@ func TestSessions(t *testing.T) {
 		if c == nil || c.Username != "ann" || !c.CreatedAt.Equal(at) || !c.DisconnectedAt.IsZero() || len(c.Subscriptions) != len(many)-1 {
 			t.Fatalf("session = %+v", c)
 		}
-		for _, want := range []Subscription{{"a/#", 2}, {long, 2}} {
+		for _, want := range []Subscription{{Filter: "a/#", QoS: 2, RetainAsPublished: true}, many[2]} {
 			if !slices.Contains(c.Subscriptions, want) {
 				t.Errorf("subscription %.10q is missing", want.Filter)
 			}
@@ -81,11 +87,13 @@ func TestSessions(t *testing.T) {
 			t.Fatalf("%d messages, want 2", len(c.Messages))
 		}
 		first, second := c.Messages[0], c.Messages[1]
-		if first.Key.Seq != 1 || first.State != "released" || first.PacketID != 7 || first.Message.Topic != "" || len(first.Message.Payload) != 0 {
+		if first.Key.Seq != 1 || first.State != "released" || first.PacketID != 7 || first.Message.Topic != "" ||
+			len(first.Message.Payload)+len(first.Message.Properties) != 0 || !first.Message.ValidUntil.IsZero() {
 			t.Errorf("released message = %+v", first)
 		}
 		if m := second.Message; second.PacketID != 65535 || m.QoS != 2 || !m.Retained || m.ClientID != "publisher" ||
-			string(m.Payload) != "in" || !m.Timestamp.Equal(incoming.Message.Timestamp) {
+			string(m.Payload) != "in" || !m.Timestamp.Equal(incoming.Message.Timestamp) ||
+			string(m.Properties) != "\x03\x00\xff" || !m.ValidUntil.Equal(incoming.Message.ValidUntil) {
 			t.Errorf("incoming message = %+v", second)
 		}
 
@@ -97,7 +105,7 @@ func TestSessions(t *testing.T) {
 		if got := sessionByID(t, s, "C"); !got.DisconnectedAt.Equal(at) {
 			t.Error("the time of a client that was already away changed")
 		}
-		must(t, s.SaveDisconnect(ctx, "c", time.Time{}))
+		must(t, s.UpdateSession(ctx, Session{ClientID: "c"}))
 		if got := sessionByID(t, s, "c"); !got.DisconnectedAt.IsZero() {
 			t.Error("a connected client has a disconnect time")
 		}
@@ -114,7 +122,7 @@ func TestSessions(t *testing.T) {
 		}
 		must(t, s.DeleteSession(ctx, "C"))
 		must(t, s.DeleteSession(ctx, "C"))
-		for _, table := range tables[:3] {
+		for _, table := range tables[:sessionTables] {
 			if n, err := s.count(ctx, table, where{}); err != nil || n != 0 {
 				t.Errorf("%s has %d rows, error %v", table, n, err)
 			}
@@ -217,18 +225,154 @@ func TestMessagesWhileTheUserIsDeleted(t *testing.T) {
 	})
 }
 
-// A database of the first v2 migration gets the new tables and keeps its data.
-func TestUpgradeFromTheFirstMigration(t *testing.T) {
+func TestSessionExpiryAndWill(t *testing.T) {
 	onEachBackend(t, func(t *testing.T, s *Store) {
-		ctx := t.Context()
-		must(t, s.CreateUser(ctx, auth.User{Username: "ann", TokenEpoch: "e", CreatedAt: now()}))
-		for _, table := range tables[:3] {
-			_, err := s.db.ExecContext(ctx, "DROP TABLE "+table)
+		ctx, at := t.Context(), now()
+		must(t, s.CreateSession(ctx, Session{ClientID: "c", CreatedAt: at, Expiry: new(uint32(0))}))
+		must(t, s.CreateSession(ctx, Session{ClientID: "d", CreatedAt: at}))
+		if c, d := sessionByID(t, s, "c"), sessionByID(t, s, "d"); c.Expiry == nil || *c.Expiry != 0 || c.Will != nil || d.Expiry != nil {
+			t.Errorf("new sessions: %+v, %+v", c, d)
+		}
+
+		will := Will{
+			Message: Message{Topic: strings.Repeat("w", 60_000), Payload: []byte{0, 0xff}, QoS: 2, Retained: true, Properties: []byte{3, 0, 0xff}},
+			DueAt:   at.Add(time.Hour), MessageExpiry: new(uint32(1<<32 - 1)),
+		}
+		away := Session{ClientID: "c", DisconnectedAt: at, Expiry: new(uint32(1<<32 - 1)), Will: &will}
+		must(t, s.UpdateSession(ctx, away))
+		got := sessionByID(t, s, "c")
+		if !got.DisconnectedAt.Equal(at) || !got.CreatedAt.Equal(at) || *got.Expiry != 1<<32-1 || got.Will == nil {
+			t.Fatalf("session = %+v", got)
+		}
+		if w, m := got.Will, got.Will.Message; m.Topic != will.Message.Topic || string(m.Payload) != "\x00\xff" || m.QoS != 2 || !m.Retained ||
+			string(m.Properties) != "\x03\x00\xff" || m.ClientID != "c" || !w.DueAt.Equal(will.DueAt) || *w.MessageExpiry != 1<<32-1 {
+			t.Errorf("will = %+v", w)
+		}
+
+		// A bad will changes nothing, also not the rest of the session.
+		if s.UpdateSession(ctx, Session{ClientID: "c", Will: &Will{Message: Message{Topic: "t", QoS: 3}, DueAt: at}}) == nil {
+			t.Error("a will with QoS 3 accepted")
+		}
+		if got := sessionByID(t, s, "c"); got.DisconnectedAt.IsZero() || got.Will == nil || got.Will.Message.QoS != 2 {
+			t.Errorf("after a refused change: %+v", got)
+		}
+
+		away.Will = &Will{Message: Message{Topic: "t"}, DueAt: at}
+		must(t, s.UpdateSession(ctx, away)) // replaces it
+		if w := sessionByID(t, s, "c").Will; w.Message.Topic != "t" || w.MessageExpiry != nil || w.Message.Retained || len(w.Message.Properties) != 0 {
+			t.Errorf("new will = %+v", w)
+		}
+		must(t, s.UpdateSession(ctx, Session{ClientID: "c"}))
+		if got := sessionByID(t, s, "c"); got.Will != nil || got.Expiry != nil || !got.DisconnectedAt.IsZero() {
+			t.Errorf("connected again: %+v", got)
+		}
+
+		must(t, s.UpdateSession(ctx, away))
+		must(t, s.CreateSession(ctx, Session{ClientID: "c", CreatedAt: at}))
+		if got := sessionByID(t, s, "c"); got.Will != nil {
+			t.Error("a new session has the will of the old one")
+		}
+		away.ClientID = "gone" // its user was deleted in the meantime
+		must(t, s.UpdateSession(ctx, away))
+		if n, err := s.count(ctx, "gomqtt_session_wills", where{}); err != nil || n != 0 {
+			t.Errorf("%d wills, error %v", n, err)
+		}
+	})
+}
+
+// Clients come and go at the same time, with and without a will.
+func TestParallelUpdateSession(t *testing.T) {
+	onEachBackend(t, func(t *testing.T, s *Store) {
+		var wg sync.WaitGroup
+		failed := make([]error, 30)
+		for i := range failed {
+			session := Session{ClientID: "c" + strings.Repeat("x", i), CreatedAt: now()}
+			must(t, s.CreateSession(t.Context(), session))
+			wg.Go(func() {
+				for range 5 {
+					away := session
+					away.DisconnectedAt, away.Will = now(), &Will{Message: Message{Topic: "t"}, DueAt: now()}
+					failed[i] = errors.Join(failed[i], s.UpdateSession(t.Context(), away), s.UpdateSession(t.Context(), session))
+				}
+			})
+		}
+		wg.Wait()
+		must(t, errors.Join(failed...))
+	})
+}
+
+// undo runs the undo file of a migration, as an operator would.
+func undo(t *testing.T, s *Store, version string) {
+	t.Helper()
+	raw, err := os.ReadFile("migrations/" + s.dialect.name + "/" + version + ".undo.txt")
+	must(t, err)
+	_, statements, found := strings.Cut(string(raw), "\n\n")
+	if !found {
+		t.Fatal("no empty line after the introduction")
+	}
+	conn, err := s.db.Conn(t.Context()) // for BEGIN and COMMIT
+	must(t, err)
+	defer func() { _ = conn.Close() }()
+	for statement := range strings.SplitSeq(statements, ";\n") {
+		if statement = strings.TrimSpace(statement); statement != "" {
+			_, err := conn.ExecContext(t.Context(), statement)
 			must(t, err)
 		}
-		_, err := s.exec(ctx, s.db, "DELETE FROM gomqtt_schema_migrations WHERE version = ?", "20261225_01_sessions")
-		must(t, err)
+	}
+}
+
+const (
+	sessionsMigration = "20261225_01_sessions"
+	mqtt5Migration    = "20261225_02_mqtt5"
+)
+
+// Every database of an earlier version gets the new schema and keeps its data.
+func TestUpgrade(t *testing.T) {
+	onEachBackend(t, func(t *testing.T, s *Store) {
+		ctx, at := t.Context(), now()
+		must(t, s.CreateUser(ctx, auth.User{Username: "ann", TokenEpoch: "e", CreatedAt: at}))
+		must(t, s.CreateSession(ctx, Session{ClientID: "c", Username: "ann", CreatedAt: at, DisconnectedAt: at}))
+		must(t, s.ChangeSubscriptions(ctx, "c", []Subscription{{Filter: "t", QoS: 1}}, nil))
+		must(t, s.ChangeSessionMessages(ctx, []SessionMessage{sessionMessage("c", 1, "queued", 0, "x")}, nil))
+		must(t, s.SaveRetained(ctx, Message{Topic: "r", Payload: []byte("x"), Timestamp: at}))
+		check := func() {
+			t.Helper()
+			c := sessionByID(t, s, "c")
+			if c == nil || c.Expiry != nil || c.Will != nil || !slices.Equal(c.Subscriptions, []Subscription{{Filter: "t", QoS: 1}}) || len(c.Messages) != 1 {
+				t.Fatalf("session = %+v", c)
+			}
+			if m := c.Messages[0].Message; string(m.Payload) != "x" || len(m.Properties) != 0 || !m.ValidUntil.IsZero() {
+				t.Errorf("message = %+v", m)
+			}
+			retained, err := s.ListRetained(ctx)
+			if err != nil || len(retained) != 1 || len(retained[0].Properties) != 0 || !retained[0].ValidUntil.IsZero() {
+				t.Errorf("retained = %+v, error %v", retained, err)
+			}
+		}
+
+		undo(t, s, mqtt5Migration)
 		must(t, s.migrate(ctx))
-		must(t, s.CreateSession(ctx, Session{ClientID: "c", Username: "ann", CreatedAt: now()}))
+		check()
+
+		if s.dialect.name == "mysql" { // it keeps the first statements of an interrupted migration
+			migrations, err := loadMigrations("mysql")
+			must(t, err)
+			i := slices.IndexFunc(migrations, func(m migration) bool { return m.version == mqtt5Migration })
+			statements := migrations[i].statements
+			for done := range statements {
+				undo(t, s, mqtt5Migration)
+				for _, statement := range statements[:done+1] {
+					_, err := s.db.ExecContext(ctx, statement)
+					must(t, err)
+				}
+				must(t, s.migrate(ctx))
+				check()
+			}
+		}
+
+		undo(t, s, mqtt5Migration)
+		undo(t, s, sessionsMigration)
+		must(t, s.migrate(ctx))
+		must(t, s.CreateSession(ctx, Session{ClientID: "c", Username: "ann", CreatedAt: at}))
 	})
 }

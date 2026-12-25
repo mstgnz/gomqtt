@@ -74,6 +74,7 @@ var postgresDialect = dialect{
 		// Classes 22 (data exception), 23 (constraint) and 54 (program limit).
 		return errors.As(err, &pgErr) && len(pgErr.Code) == 5 && slices.Contains([]string{"22", "23", "54"}, pgErr.Code[:2])
 	},
+	alreadyDone: func(error) bool { return false }, // an interrupted migration is rolled back
 	lock: func(ctx context.Context, conn *sql.Conn) error {
 		ctx, cancel := context.WithTimeout(ctx, migrationLockSeconds*time.Second)
 		defer cancel()

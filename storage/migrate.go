@@ -111,7 +111,7 @@ func (s *Store) applyMigration(ctx context.Context, conn *sql.Conn, m migration)
 	}
 	defer func() { _ = tx.Rollback() }() // no effect after a commit
 	for _, statement := range m.statements {
-		if _, err := tx.ExecContext(ctx, statement); err != nil {
+		if _, err := tx.ExecContext(ctx, statement); err != nil && !s.dialect.alreadyDone(err) {
 			return err
 		}
 	}

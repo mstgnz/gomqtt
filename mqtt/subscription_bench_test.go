@@ -13,10 +13,10 @@ func BenchmarkMatch(b *testing.B) {
 		b.Run(name, func(b *testing.B) {
 			s := newSubscriptions()
 			for i := range 1000 {
-				s.add(&session{}, filter(i), QoS0)
+				s.add(&session{}, Subscription{Filter: filter(i)})
 			}
 			for b.Loop() {
-				if len(s.match("devices/500/state")) != 1 {
+				if len(s.match("devices/500/state", nil)) != 1 {
 					b.Fatal("no match")
 				}
 			}

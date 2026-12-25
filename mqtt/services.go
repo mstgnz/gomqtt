@@ -24,6 +24,30 @@ type Message struct {
 	ClientID  string // publisher
 	Timestamp time.Time
 	ExpiresAt time.Time // zero means that the history keeps it forever
+
+	// Properties are the MQTT 5 properties that go on to the receivers, in their encoded form. All
+	// receivers share them, so they are never changed.
+	Properties []byte
+	ValidUntil time.Time // message expiry of MQTT 5, zero means never
+}
+
+// expired reports whether the message must not be sent for the first time any more (MQTT-3.3.2-5).
+func (m *Message) expired(now time.Time) bool {
+	return !m.ValidUntil.IsZero() && !now.Before(m.ValidUntil)
+}
+
+// size is what the message counts in the memory of its user.
+func (m *Message) size() int64 {
+	return int64(len(m.Topic)+len(m.Payload)+len(m.Properties)) + messageOverhead
+}
+
+// Will is the message that the broker publishes when a connection ends without a goodbye.
+type Will struct {
+	Message       Message
+	MessageExpiry *uint32       // seconds after the publication, nil for never
+	Delay         time.Duration // how long the client may take to come back
+	DueAt         time.Time     // set when the connection ends
+	from          publisher
 }
 
 // ClientState is the state of a client that the store keeps.
@@ -60,8 +84,11 @@ type ClientStore interface {
 
 // Subscription is one topic filter of a session.
 type Subscription struct {
-	Filter string
-	QoS    byte
+	Filter            string
+	QoS               byte
+	NoLocal           bool   // not for messages of the client itself
+	RetainAsPublished bool   // messages keep their retain flag
+	ID                uint32 // 0 without an identifier
 }
 
 // SessionState is a persistent session without its content.
@@ -70,6 +97,8 @@ type SessionState struct {
 	Username       string // empty for an anonymous client
 	CreatedAt      time.Time
 	DisconnectedAt time.Time // zero while the client is connected
+	Expiry         *uint32   // seconds after the disconnect, nil when only the setting limits it
+	Will           *Will     // waits until its time or the end of the session; without Delay
 }
 
 // StoredSession is a persistent session with its messages ordered by Seq.
@@ -83,7 +112,9 @@ type StoredSession struct {
 type SessionStore interface {
 	// CreateSession also deletes what an earlier session of the client ID left behind.
 	CreateSession(ctx context.Context, state SessionState) error
-	SaveDisconnect(ctx context.Context, clientID string, at time.Time) error
+	// UpdateSession replaces DisconnectedAt, Expiry and Will, all or none. It leaves out a session
+	// that does not exist any more.
+	UpdateSession(ctx context.Context, state SessionState) error
 	DeleteSession(ctx context.Context, clientID string) error
 	SessionContentStore
 }

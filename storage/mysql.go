@@ -12,12 +12,13 @@ import (
 )
 
 const (
-	mysqlDuplicateEntry = 1062
-	mysqlNoParentRow    = 1452
-	mysqlPacketTooLarge = 1153
-	mysqlWrongValue     = 1366
-	mysqlCheckViolated  = 3819
-	mysqlMigrationLock  = "gomqtt_migrate"
+	mysqlDuplicateColumn = 1060
+	mysqlDuplicateEntry  = 1062
+	mysqlNoParentRow     = 1452
+	mysqlPacketTooLarge  = 1153
+	mysqlWrongValue      = 1366
+	mysqlCheckViolated   = 3819
+	mysqlMigrationLock   = "gomqtt_migrate"
 )
 
 // OpenMySQL connects to MySQL 8.0.19 or newer and brings the schema up to date.
@@ -74,6 +75,10 @@ var mysqlDialect = dialect{
 		}
 		class := string(myErr.SQLState[:2])
 		return class == "22" || class == "23" // data exception, constraint
+	},
+	alreadyDone: func(err error) bool {
+		var myErr *mysql.MySQLError
+		return errors.As(err, &myErr) && myErr.Number == mysqlDuplicateColumn
 	},
 	lock: func(ctx context.Context, conn *sql.Conn) error {
 		var got sql.NullInt64

@@ -19,11 +19,12 @@ type sessionStore struct {
 	broken   error
 	refuse   string // messages with this topic are refused, with everything in the same call
 	writes   int    // saved messages
+	during   func() // runs in UpdateSession, after the caller has read the state
 }
 
 type storedSession struct {
 	state    SessionState
-	subs     map[string]byte
+	subs     map[string]Subscription
 	messages map[int64]SessionMessage
 }
 
@@ -39,18 +40,33 @@ func (f *sessionStore) CreateSession(_ context.Context, state SessionState) erro
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.broken == nil {
-		f.sessions[state.ClientID] = &storedSession{state, map[string]byte{}, map[int64]SessionMessage{}}
+		f.sessions[state.ClientID] = &storedSession{state, map[string]Subscription{}, map[int64]SessionMessage{}}
 	}
 	return f.broken
 }
 
-func (f *sessionStore) SaveDisconnect(_ context.Context, id string, at time.Time) error {
+func (f *sessionStore) UpdateSession(_ context.Context, state SessionState) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if stored := f.sessions[id]; stored != nil && f.broken == nil {
-		stored.state.DisconnectedAt = at
+	if f.during != nil {
+		f.during()
+	}
+	if stored := f.sessions[state.ClientID]; stored != nil && f.broken == nil {
+		stored.state.DisconnectedAt, stored.state.Expiry, stored.state.Will = state.DisconnectedAt, state.Expiry, nil
+		if state.Will != nil { // only what the database has columns for
+			stored.state.Will = &Will{Message: state.Will.Message, MessageExpiry: state.Will.MessageExpiry, DueAt: state.Will.DueAt}
+		}
 	}
 	return f.broken
+}
+
+func (f *sessionStore) state(id string) SessionState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if stored := f.sessions[id]; stored != nil {
+		return stored.state
+	}
+	return SessionState{}
 }
 
 func (f *sessionStore) DeleteSession(_ context.Context, id string) error {
@@ -76,7 +92,7 @@ func (f *sessionStore) ChangeSubscriptions(_ context.Context, id string, save []
 		delete(stored.subs, filter)
 	}
 	for _, sub := range save {
-		stored.subs[sub.Filter] = sub.QoS
+		stored.subs[sub.Filter] = sub
 	}
 	return nil
 }
@@ -110,8 +126,8 @@ func (f *sessionStore) list() []StoredSession {
 	var list []StoredSession
 	for _, stored := range f.sessions {
 		item := StoredSession{SessionState: stored.state}
-		for filter, qos := range stored.subs {
-			item.Subscriptions = append(item.Subscriptions, Subscription{filter, qos})
+		for _, sub := range stored.subs {
+			item.Subscriptions = append(item.Subscriptions, sub)
 		}
 		for _, m := range stored.messages {
 			item.Messages = append(item.Messages, m)
@@ -210,19 +226,19 @@ func TestAcknowledgedMessagesAreNeverStored(t *testing.T) {
 	sess := s.newSession("c", "", true)
 	message := func(id string) Message { return Message{Topic: id, QoS: QoS1} }
 
-	sess.enqueue(message("a"))
+	sess.enqueue(message("a"), true)
 	sess.trim(1)
 	sess.recheck(func(string) bool { return false }) // gone before the first flush
 	if err := j.flush(); err != nil || store.writes != 0 {
 		t.Errorf("%d writes, error %v", store.writes, err)
 	}
 
-	sess.enqueue(message("b"))
+	sess.enqueue(message("b"), true)
 	store.fail(errors.New("database is away"))
 	if j.flush() == nil {
 		t.Error("no error from the store")
 	}
-	sess.enqueue(message("c"))
+	sess.enqueue(message("c"), true)
 	store.fail(nil)
 	if err := j.flush(); err != nil || store.messages("c") != 2 {
 		t.Errorf("%d messages after the second try, error %v", store.messages("c"), err)
@@ -239,11 +255,11 @@ func TestAcknowledgedMessagesAreNeverStored(t *testing.T) {
 	if err := j.flush(); err != nil || store.messages("c") != journalBatch+1 {
 		t.Errorf("%d messages, error %v", store.messages("c"), err)
 	}
-	sess.enqueue(message("d"))
-	if err := j.endSession("c", false, sess.end); err != nil {
+	sess.enqueue(message("d"), true)
+	if err := j.endSession("c", false, func() { sess.end() }); err != nil {
 		t.Error(err)
 	}
-	sess.enqueue(message("e"))
+	sess.enqueue(message("e"), true)
 	_ = store.CreateSession(t.Context(), SessionState{ClientID: "c"}) // a later session with the same ID
 	if err := j.flush(); err != nil || store.messages("c") != 0 || s.sessionMemory.used("") != 0 {
 		t.Errorf("the new session has %d messages, %d bytes, error %v", store.messages("c"), s.sessionMemory.used(""), err)

@@ -2,6 +2,7 @@ package mqtt
 
 import (
 	"cmp"
+	"crypto/rand"
 	"errors"
 	"log/slog"
 	"maps"
@@ -41,8 +42,11 @@ type entry struct {
 	restored bool // from the store, which can be a second behind after a crash
 }
 
-func (e *entry) size() int64 {
-	return int64(len(e.Message.Topic)+len(e.Message.Payload)) + messageOverhead
+func (e *entry) size() int64 { return e.Message.size() }
+
+// clearContent leaves what a finished message still needs. Its expiry has no meaning any more.
+func (m *Message) clearContent() {
+	m.Topic, m.Payload, m.Properties, m.ValidUntil = "", nil, nil, time.Time{}
 }
 
 // session is what the broker keeps for a client ID: subscriptions (in subscriptions), messages
@@ -54,17 +58,23 @@ type session struct {
 	journal     *journal // nil when nothing is stored
 	memory      *memoryUse
 	maxMessages int
+	maxExpiry   time.Duration // the setting, 0 is no limit
 	online      atomic.Bool
 
 	mu             sync.Mutex // protects the fields below
 	client         *Client    // nil while the client is away
 	disconnectedAt time.Time
-	discard        bool // the user was deleted: do not keep the session
+	expiry         *uint32 // what the client wants, in seconds; nil leaves only the setting
+	will           *Will   // waits while the client is away
+	stale          bool    // the store does not have the current state yet
+	discard        bool    // the user was deleted: do not keep the session
 	ended          bool
 	inflight       map[uint16]*entry // sent or released
+	again          []*entry          // of inflight: not sent on this connection yet, the oldest first
 	incoming       map[uint16]*entry
-	queue          []*entry // waits for a free place in inflight, in the order of arrival
-	live           int      // live entries in queue; a slow client is recognised by them
+	queue          []*entry  // waits for a free place in inflight, in the order of arrival
+	nextEnd        time.Time // no message in queue expires before it, zero when none expires
+	live           int       // live entries in queue; a slow client is recognised by them
 	nextID         uint16
 	nextSeq        int64
 	warned         bool // about dropped messages, once per connection
@@ -73,7 +83,7 @@ type session struct {
 func (s *Server) newSession(id, user string, persistent bool) *session {
 	sess := &session{
 		id: id, user: user, persistent: persistent,
-		memory: s.sessionMemory, maxMessages: s.config.Sessions.MaxMessages,
+		memory: s.sessionMemory, maxMessages: s.config.Sessions.MaxMessages, maxExpiry: s.config.Sessions.Expiry,
 		inflight: make(map[uint16]*entry),
 		incoming: make(map[uint16]*entry),
 	}
@@ -86,7 +96,7 @@ func (s *Server) newSession(id, user string, persistent bool) *session {
 // deliver sends or keeps a message of another client. It does not wait.
 func (s *session) deliver(m Message) {
 	if m.QoS > QoS0 {
-		s.enqueue(m)
+		s.enqueue(m, true)
 		return
 	}
 	s.mu.Lock()
@@ -101,7 +111,7 @@ func (s *session) deliver(m Message) {
 // so it may wait, and the number of retained messages does not count as a slow client.
 func (s *session) deliverRetained(c *Client, m Message) {
 	if m.QoS > QoS0 {
-		s.enqueue(m)
+		s.enqueue(m, false)
 		return
 	}
 	if packet, err := encodePublish(m, 0, false); err != nil {
@@ -111,22 +121,22 @@ func (s *session) deliverRetained(c *Client, m Message) {
 	}
 }
 
-// enqueue sees from m.Retain whether the message answers a subscribe: publish clears the flag.
-func (s *session) enqueue(m Message) {
+// enqueue sends or keeps a message with QoS 1 or 2. live is false for an answer to a subscribe.
+func (s *session) enqueue(m Message, live bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ended || (s.client == nil && !s.persistent) {
 		return
 	}
 	e := s.newEntry(MessageQueued, 0, m)
-	if s.client != nil && len(s.queue) == 0 && len(s.inflight) < maxInflight {
+	if len(s.queue)+len(s.again) == 0 && s.hasRoom() {
 		s.send(e)
 		return
 	}
 	limit := 0 // messages, 0 means that only the memory is limited
 	if s.client == nil {
 		limit = s.maxMessages
-	} else if e.live = !m.Retain; e.live {
+	} else if e.live = live; e.live {
 		if s.live >= s.client.maxQueue {
 			slog.Warn("client is too slow, connection closed", "client", s.id)
 			s.client.close("queue full")
@@ -135,8 +145,14 @@ func (s *session) enqueue(m Message) {
 		s.live++
 	}
 	s.queue = append(s.queue, e)
+	s.nextEnd = earlier(s.nextEnd, m.ValidUntil)
 	s.save(e)
 	s.trim(limit)
+}
+
+// hasRoom reports whether the client is there and accepts one more unacknowledged message.
+func (s *session) hasRoom() bool {
+	return s.client != nil && len(s.inflight)-len(s.again) < s.client.window
 }
 
 func (s *session) newEntry(state SessionMessageState, id uint16, m Message) *entry {
@@ -160,8 +176,8 @@ func (s *session) forget(e *entry) {
 }
 
 // trim drops the oldest waiting messages until the session fits into its limits. While the client
-// is away, a lack of memory also costs messages that it has not acknowledged, and packet IDs of
-// QoS 2 messages that it has not finished.
+// is away, a lack of memory also costs messages that it has not acknowledged, packet IDs of QoS 2
+// messages that it has not finished, and in the end its will.
 func (s *session) trim(limit int) {
 	for len(s.queue) > 0 && (s.memory.full(s.user) || (limit > 0 && len(s.inflight)+len(s.queue) > limit)) {
 		s.warnFull()
@@ -184,6 +200,30 @@ func (s *session) trim(limit int) {
 		}
 		s.forget(e)
 	}
+	if s.will != nil && s.memory.full(s.user) {
+		slog.Warn("will message dropped, no memory", "client", s.id, "user", s.user)
+		s.settleWill()
+	}
+}
+
+// setWill also counts the will in the memory of the user.
+func (s *session) setWill(will *Will) {
+	if s.will != nil {
+		s.memory.add(s.user, -s.will.Message.size())
+	}
+	if s.will = will; will != nil {
+		s.memory.add(s.user, will.Message.size())
+	}
+}
+
+// settleWill returns the waiting will and forgets it, so that only one caller can send it.
+func (s *session) settleWill() *Will {
+	will := s.will
+	if will != nil {
+		s.setWill(nil)
+		s.stale = s.journal != nil
+	}
+	return will
 }
 
 func (s *session) warnFull() {
@@ -224,11 +264,50 @@ func (s *session) send(e *entry) {
 	s.client.sendPublish(packet)
 }
 
-// fill sends waiting messages while the client has free places.
-func (s *session) fill() {
-	for s.client != nil && len(s.queue) > 0 && len(s.inflight) < maxInflight {
-		s.send(s.pop())
+// sendAgain repeats a message or its PUBREL on a new connection.
+func (s *session) sendAgain(e *entry) {
+	var packet []byte
+	var err error
+	if e.State == MessageReleased {
+		packet, err = NewPubRelPacket(e.PacketID).Encode()
+	} else {
+		packet, err = encodePublish(e.Message, e.PacketID, true)
 	}
+	if err != nil {
+		slog.Error("mqtt encode", "topic", e.Message.Topic, "error", err)
+		delete(s.inflight, e.PacketID)
+		s.forget(e)
+		return
+	}
+	s.client.sendPublish(packet)
+}
+
+// fill sends waiting messages while the client has free places. One that expired while it waited is
+// dropped, but one that was sent before is not.
+func (s *session) fill() {
+	now := time.Now()
+	for s.hasRoom() {
+		switch {
+		case len(s.again) > 0:
+			e := s.again[0]
+			s.again[0] = nil
+			s.again = s.again[1:]
+			s.sendAgain(e)
+		case len(s.queue) > 0:
+			if e := s.pop(); e.Message.expired(now) {
+				s.forget(e)
+			} else {
+				s.send(e)
+			}
+		default:
+			return
+		}
+	}
+}
+
+// answered takes a message out of again: the client knows it from an earlier connection.
+func (s *session) answered(e *entry) {
+	s.again = slices.DeleteFunc(s.again, func(other *entry) bool { return other == e })
 }
 
 // acknowledged handles PUBACK (qos 1) and PUBCOMP (qos 2).
@@ -240,6 +319,7 @@ func (s *session) acknowledged(id uint16, qos byte) {
 		return
 	}
 	delete(s.inflight, id)
+	s.answered(e)
 	s.forget(e)
 	s.fill()
 }
@@ -252,8 +332,10 @@ func (s *session) received(id uint16) {
 	if e == nil || e.Message.QoS != QoS2 || e.State == MessageReleased {
 		return
 	}
+	s.answered(e)
 	s.memory.add(s.user, -e.size())
-	e.State, e.Message.Topic, e.Message.Payload = MessageReleased, "", nil
+	e.State = MessageReleased
+	e.Message.clearContent()
 	s.memory.add(s.user, e.size())
 	s.save(e)
 }
@@ -284,7 +366,7 @@ func (s *session) delivered(id uint16, m Message) {
 	if old := s.incoming[id]; old != nil {
 		s.forget(old)
 	}
-	m.Topic, m.Payload = "", nil
+	m.clearContent()
 	e := s.newEntry(MessageIncoming, id, m)
 	s.incoming[id] = e
 	s.save(e)
@@ -305,52 +387,59 @@ func ordered(entries map[uint16]*entry) []*entry {
 	return slices.SortedFunc(maps.Values(entries), func(a, b *entry) int { return cmp.Compare(a.Seq, b.Seq) })
 }
 
-// attach gives the session to a new connection and sends again what the client has not
-// acknowledged (MQTT-4.4.0-1, MQTT-4.6.0-1). The writer of c must not run yet.
+// attach gives the session to a new connection, which cancels a waiting will (MQTT-3.1.3-9), and
+// sends again what the client has not acknowledged (MQTT-4.4.0-1, MQTT-4.6.0-1), as far as its
+// window allows. The writer of c must not run yet.
 func (s *session) attach(c *Client, mayRead func(topic string) bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.dropForbidden(mayRead)
-	s.client = c
+	s.client, s.expiry = c, c.expiry
+	s.setWill(nil)
+	s.stale = false // the caller has stored the resume
 	s.live, s.warned = 0, false
 	for _, e := range s.queue {
 		e.live = false // the backlog does not make the client slow
 	}
-	again := ordered(s.inflight)
-	if len(again) > cap(c.publishes) { // possible after a crash only
-		c.publishes = make(chan []byte, len(again))
+	unfinished := ordered(s.inflight)
+	if len(unfinished) > cap(c.publishes) { // possible after a crash only
+		c.publishes = make(chan []byte, len(unfinished))
 	}
-	for _, e := range again {
-		var packet []byte
-		var err error
-		if e.State == MessageReleased {
-			packet, err = NewPubRelPacket(e.PacketID).Encode()
-		} else {
-			packet, err = encodePublish(e.Message, e.PacketID, true)
-		}
-		if err != nil {
-			slog.Error("mqtt encode", "topic", e.Message.Topic, "error", err)
-			delete(s.inflight, e.PacketID)
-			s.forget(e)
+	free := c.window
+	for _, e := range unfinished {
+		if e.State == MessageSent && free <= 0 {
+			s.again = append(s.again, e)
 			continue
 		}
-		c.sendPublish(packet)
+		free-- // a PUBREL goes out in any case
+		s.sendAgain(e)
 	}
 	s.fill()
 	s.online.Store(true)
 }
 
-// detach keeps the session without a connection. It returns false when the session has to end.
-func (s *session) detach(now time.Time) bool {
+// detach keeps the session without a connection, and will until it is due. It returns false when
+// the session has to end; the will is then up to the caller.
+func (s *session) detach(now time.Time, will *Will) bool {
 	s.online.Store(false)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.client, s.disconnectedAt = nil, now
-	if !s.persistent || s.discard {
+	s.client, s.disconnectedAt, s.again = nil, now, nil
+	if !s.persistent || s.discard || (s.expiry != nil && *s.expiry == 0) {
 		return false
 	}
+	s.setWill(will)
 	s.trim(s.maxMessages)
 	return true
+}
+
+// stateToStore is what the store keeps of the session apart from its content. The caller stores it
+// and reports a failure with markStale. A change in the meantime makes the store stale again.
+func (s *session) stateToStore() SessionState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stale = false
+	return SessionState{ClientID: s.id, Username: s.user, DisconnectedAt: s.disconnectedAt, Expiry: s.expiry, Will: s.will}
 }
 
 // abandon makes the session end with its connection, which it returns.
@@ -361,20 +450,82 @@ func (s *session) abandon() *Client {
 	return s.client
 }
 
-func (s *session) expired(now time.Time, expiry time.Duration) bool {
+func (s *session) expired(now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.client == nil && expiry > 0 && now.Sub(s.disconnectedAt) >= expiry
+	return s.isOver(now)
 }
 
-// end frees the messages. Nothing reaches the session or the journal afterwards.
-func (s *session) end() {
+// isOver needs s.mu. The setting limits what the client asked for.
+func (s *session) isOver(now time.Time) bool {
+	if s.client != nil {
+		return false
+	}
+	away := now.Sub(s.disconnectedAt)
+	return (s.maxExpiry > 0 && away >= s.maxExpiry) || (s.expiry != nil && away >= time.Duration(*s.expiry)*time.Second)
+}
+
+// willDue reports whether the will has to go out: at its time or at the end of the session,
+// whichever comes first. It needs s.mu.
+func (s *session) willDue(now time.Time) bool {
+	return s.will != nil && s.client == nil && (!now.Before(s.will.DueAt) || s.isOver(now))
+}
+
+// takeDueWill returns the will when it has to go out, and only to one caller.
+func (s *session) takeDueWill(now time.Time) *Will {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.willDue(now) {
+		return nil
+	}
+	return s.settleWill()
+}
+
+func (s *session) hasDueWill(now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.willDue(now)
+}
+
+func (s *session) isStale() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stale
+}
+
+func (s *session) markStale() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stale = true
+}
+
+// dropExpired frees the memory of waiting messages whose time is over. It searches only when there
+// can be one.
+func (s *session) dropExpired(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.nextEnd.IsZero() || now.Before(s.nextEnd) {
+		return
+	}
+	s.nextEnd = time.Time{}
+	s.keepQueued(func(e *entry) bool {
+		if e.Message.expired(now) {
+			return false
+		}
+		s.nextEnd = earlier(s.nextEnd, e.Message.ValidUntil)
+		return true
+	})
+}
+
+// end frees the messages and returns the will that still waits, for the caller to send. Nothing
+// reaches the session or the journal afterwards.
+func (s *session) end() *Will {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ended {
-		return
+		return nil
 	}
-	s.ended, s.client = true, nil
+	s.ended, s.client, s.again = true, nil, nil
 	var size int64
 	for _, e := range s.queue {
 		size += e.size()
@@ -388,6 +539,7 @@ func (s *session) end() {
 	s.queue, s.live = nil, 0
 	clear(s.inflight)
 	clear(s.incoming)
+	return s.settleWill()
 }
 
 // recheck drops the messages that the user may no longer read.
@@ -398,11 +550,11 @@ func (s *session) recheck(mayRead func(topic string) bool) {
 	s.fill()
 }
 
-// dropForbidden needs s.mu. A connected client already has the messages in inflight.
-func (s *session) dropForbidden(mayRead func(topic string) bool) {
+// keepQueued forgets the waiting messages that keep refuses.
+func (s *session) keepQueued(keep func(e *entry) bool) {
 	kept := make([]*entry, 0, len(s.queue))
 	for _, e := range s.queue {
-		if mayRead(e.Message.Topic) {
+		if keep(e) {
 			kept = append(kept, e)
 			continue
 		}
@@ -412,6 +564,11 @@ func (s *session) dropForbidden(mayRead func(topic string) bool) {
 		s.forget(e)
 	}
 	s.queue = kept
+}
+
+// dropForbidden needs s.mu. A connected client already has the messages in inflight.
+func (s *session) dropForbidden(mayRead func(topic string) bool) {
+	s.keepQueued(func(e *entry) bool { return mayRead(e.Message.Topic) })
 	if s.client != nil {
 		return
 	}
@@ -423,12 +580,19 @@ func (s *session) dropForbidden(mayRead func(topic string) bool) {
 	}
 }
 
-// load takes the messages from the store, ordered by Seq. After a crash an ID can be there twice,
-// then the later message is the valid one.
-func (s *session) load(messages []SessionMessage) {
+// load takes over what the store has. Its messages are ordered by Seq. After a crash an ID can be
+// there twice, then the later message is the valid one.
+func (s *session) load(stored StoredSession) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, m := range messages {
+	s.disconnectedAt, s.expiry = stored.DisconnectedAt, stored.Expiry
+	if stored.Will != nil {
+		will := *stored.Will
+		// Plugins take a message without a connection for one from the API.
+		will.from = publisher{id: s.id, user: s.user, connectionID: rand.Text()}
+		s.setWill(&will)
+	}
+	for _, m := range stored.Messages {
 		e := &entry{SessionMessage: m, written: true, restored: true}
 		s.memory.add(s.user, e.size())
 		s.nextSeq = max(s.nextSeq, m.Seq)
@@ -436,6 +600,7 @@ func (s *session) load(messages []SessionMessage) {
 		switch m.State {
 		case MessageQueued:
 			s.queue = append(s.queue, e)
+			s.nextEnd = earlier(s.nextEnd, m.Message.ValidUntil)
 			continue
 		case MessageIncoming:
 			entries = s.incoming

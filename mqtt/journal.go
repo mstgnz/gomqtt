@@ -207,7 +207,7 @@ func (j *journal) take() map[MessageKey]change {
 				return batch
 			}
 			batch[MessageKey{clientID, seq}] = c
-			bytes += len(c.message.Message.Topic) + len(c.message.Message.Payload)
+			bytes += len(c.message.Message.Topic) + len(c.message.Message.Payload) + len(c.message.Message.Properties)
 			delete(changes, seq)
 		}
 		delete(j.pending, clientID)

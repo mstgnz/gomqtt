@@ -1,0 +1,12 @@
+Run by hand to go back to the version before MQTT 5. The broker never runs this file.
+It deletes the waiting wills, and the properties, expiry times and options of MQTT 5. Sessions,
+subscriptions and messages stay. A message with an expiry time then never expires. MySQL cannot roll
+a DROP or an ALTER back.
+
+DROP TABLE gomqtt_session_wills;
+ALTER TABLE gomqtt_retained DROP COLUMN properties, DROP COLUMN valid_until;
+ALTER TABLE gomqtt_session_messages DROP COLUMN properties, DROP COLUMN valid_until;
+ALTER TABLE gomqtt_session_subscriptions
+    DROP COLUMN no_local, DROP COLUMN retain_as_published, DROP COLUMN subscription_id;
+ALTER TABLE gomqtt_sessions DROP COLUMN expiry_seconds;
+DELETE FROM gomqtt_schema_migrations WHERE version = '20261225_02_mqtt5';

@@ -69,15 +69,15 @@ func (s *Server) login(conn net.Conn, reader io.Reader, ip string) (*Client, err
 		}
 		return nil, err
 	}
-	if err := s.trigger(plugin.EventClientConnect, c, nil); err != nil {
-		_ = s.trigger(plugin.EventClientDisconnect, c, nil) // other plugins may have counted it
+	if err := s.trigger(plugin.EventClientConnect, &c.publisher, nil); err != nil {
+		_ = s.trigger(plugin.EventClientDisconnect, &c.publisher, nil) // other plugins may have counted it
 		_ = s.sendConnAck(conn, ConnRefusedNotAuthorized)
 		return nil, err
 	}
 
 	present, err := s.register(ctx, c, packet.CleanSession)
 	if err != nil {
-		_ = s.trigger(plugin.EventClientDisconnect, c, nil)
+		_ = s.trigger(plugin.EventClientDisconnect, &c.publisher, nil)
 		code := byte(ConnRefusedServerUnavailable)
 		if r, ok := errors.AsType[refusal](err); ok {
 			code = r.code
@@ -110,6 +110,9 @@ func (s *Server) checkConnect(ctx context.Context, c *Client, p *Packet) (byte, 
 		return ConnRefusedIdentifierRejected, errors.New("client ID is too long")
 	}
 	c.keepAlive = time.Duration(p.KeepAlive) * time.Second
+	if p.CleanSession {
+		c.expiry = new(uint32(0))
+	}
 
 	switch {
 	case !p.HasUsername():
@@ -133,10 +136,13 @@ func (s *Server) checkConnect(ctx context.Context, c *Client, p *Packet) (byte, 
 		if err := topic.ValidateName(p.WillTopic); err != nil {
 			return ConnAccepted, fmt.Errorf("will: %w", err)
 		}
-		if err := s.authorizePublish(c, p.WillTopic); err != nil {
+		if err := s.authorizePublish(&c.publisher, p.WillTopic); err != nil {
 			return ConnRefusedNotAuthorized, fmt.Errorf("will topic %q: %w", p.WillTopic, err)
 		}
-		c.will = &Message{Topic: p.WillTopic, Payload: p.WillMessage, QoS: p.WillQoS, Retain: p.WillRetain, ClientID: c.id}
+		c.will = &Will{
+			Message: Message{Topic: p.WillTopic, Payload: p.WillMessage, QoS: p.WillQoS, Retain: p.WillRetain, ClientID: c.id},
+			from:    c.publisher,
+		}
 	}
 	return ConnAccepted, nil
 }
@@ -160,21 +166,39 @@ func (s *Server) sendPacket(conn net.Conn, p *Packet) error {
 
 // logout ends the connection, and the session when it does not outlive it, and sends the will.
 func (s *Server) logout(c *Client, graceful bool) {
+	will := c.will
+	if graceful {
+		will = nil
+	}
 	func() {
 		defer s.release(c) // also after a panic, or the client ID would stay blocked
-		s.closeSession(c)
+		will = s.closeSession(c, will)
 		s.saveClient(c, false)
 	}()
-	if c.will != nil && !graceful && !s.stopping() {
-		will := *c.will
-		will.Timestamp = time.Now().UTC()
-		if err := s.authorizePublish(c, will.Topic); err != nil {
-			slog.Warn("will message dropped", "client", c.id, "topic", will.Topic, "error", err)
-		} else if err := s.publish(c, will); err != nil {
-			slog.Warn("will message dropped", "client", c.id, "topic", will.Topic, "error", err)
-		}
+	if !s.stopping() {
+		s.publishWill(will)
 	}
-	_ = s.trigger(plugin.EventClientDisconnect, c, nil) // nothing to refuse any more
+	_ = s.trigger(plugin.EventClientDisconnect, &c.publisher, nil) // nothing to refuse any more
+}
+
+// publishWill sends a will that its caller owns: the session has handed it out once.
+// The rights of the user may have changed since the login.
+func (s *Server) publishWill(will *Will) {
+	if will == nil {
+		return
+	}
+	m := will.Message
+	m.Timestamp = time.Now().UTC()
+	if will.MessageExpiry != nil {
+		m.ValidUntil = m.Timestamp.Add(time.Duration(*will.MessageExpiry) * time.Second)
+	}
+	err := s.authorizePublish(&will.from, m.Topic)
+	if err == nil {
+		err = s.publish(&will.from, m)
+	}
+	if err != nil {
+		slog.Warn("will message dropped", "client", will.from.id, "topic", m.Topic, "error", err)
+	}
 }
 
 func (s *Server) saveClient(c *Client, connected bool) {
@@ -232,7 +256,7 @@ func (s *Server) handlePacket(c *Client, p *Packet) error {
 			return fmt.Errorf("unsubscribe not stored: %w", err) // there is no error answer
 		}
 		for _, filter := range p.Topics {
-			_ = s.trigger(plugin.EventUnsubscribe, c, &Message{Topic: filter})
+			_ = s.trigger(plugin.EventUnsubscribe, &c.publisher, &Message{Topic: filter})
 		}
 		c.replyPacket(NewUnsubAckPacket(p.MessageID))
 	case PINGREQ:
@@ -282,9 +306,9 @@ func (s *Server) handlePublish(c *Client, p *Packet) error {
 // acceptPublish drops a message that is not allowed. MQTT 3.1.1 has no error answer, so the
 // client gets a normal acknowledgement (MQTT-3.3.5-2).
 func (s *Server) acceptPublish(c *Client, m Message) {
-	err := s.authorizePublish(c, m.Topic)
+	err := s.authorizePublish(&c.publisher, m.Topic)
 	if err == nil {
-		err = s.publish(c, m)
+		err = s.publish(&c.publisher, m)
 	}
 	if err != nil {
 		slog.Warn("message dropped", "client", c.id, "user", c.user, "topic", m.Topic, "error", err)
@@ -342,16 +366,16 @@ func (s *Server) handleSubscribe(c *Client, p *Packet) {
 	c.replyPacket(NewSubAckPacket(p.MessageID, codes))
 	for i, filter := range p.Topics {
 		if codes[i] != subscribeFailure {
-			s.sendRetained(c, filter, codes[i])
+			s.sendRetained(c, Subscription{Filter: filter, QoS: codes[i]})
 		}
 	}
 }
 
-func (s *Server) authorizePublish(c *Client, name string) error {
+func (s *Server) authorizePublish(from *publisher, name string) error {
 	if s.services.Authorizer == nil {
 		return nil
 	}
-	return s.services.Authorizer.AuthorizePublish(c.user, c.id, name)
+	return s.services.Authorizer.AuthorizePublish(from.user, from.id, name)
 }
 
 func (s *Server) authorizeSubscribe(sess *session, filter string) error {
@@ -361,19 +385,19 @@ func (s *Server) authorizeSubscribe(sess *session, filter string) error {
 	return s.services.Authorizer.AuthorizeSubscribe(sess.user, sess.id, filter)
 }
 
-// trigger tells the plugins about an event. c is nil for a message from the API.
-func (s *Server) trigger(event string, c *Client, m *Message) error {
+// trigger tells the plugins about an event. from is nil for a message from the API.
+func (s *Server) trigger(event string, from *publisher, m *Message) error {
 	if s.services.Events == nil {
 		return nil
 	}
 	ctx := &plugin.Context{Event: event, Timestamp: time.Now().Unix()}
-	if c != nil {
-		ctx.ClientID, ctx.Username = c.id, c.user
-		ctx.Properties = map[string]any{plugin.PropertyIP: c.ip, plugin.PropertyConnectionID: c.connectionID}
+	if from != nil {
+		ctx.ClientID, ctx.Username = from.id, from.user
+		ctx.Properties = map[string]any{plugin.PropertyIP: from.ip, plugin.PropertyConnectionID: from.connectionID}
 	}
 	if m != nil {
 		ctx.Topic, ctx.Payload, ctx.QoS, ctx.Retained = m.Topic, m.Payload, m.QoS, m.Retain
-		if c == nil {
+		if from == nil {
 			ctx.ClientID = m.ClientID
 		}
 	}

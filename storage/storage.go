@@ -15,7 +15,8 @@ const (
 // ErrNotFound means that the requested row does not exist.
 var ErrNotFound = errors.New("not found")
 
-// Message is a published message. ExpiresAt is zero for a message that is kept forever.
+// Message is a published message. ExpiresAt is zero for a message that is kept forever. The history
+// does not store the last two fields.
 type Message struct {
 	ID        int64     `json:"id"`
 	Topic     string    `json:"topic"`
@@ -25,6 +26,9 @@ type Message struct {
 	ClientID  string    `json:"client_id"`
 	Timestamp time.Time `json:"timestamp"`
 	ExpiresAt time.Time `json:"expires_at,omitzero"`
+
+	Properties []byte    `json:"-"` // forwarded MQTT 5 properties in their encoded form
+	ValidUntil time.Time `json:"-"` // message expiry of MQTT 5, zero means never
 }
 
 // MessageQuery filters the message history. Topic is an MQTT filter. Zero values do not filter.

@@ -14,16 +14,15 @@ import (
 // Client is one connection. The reader goroutine handles its packets, the writer goroutine is the
 // only one that writes to the network. What can outlive the connection is in session.
 type Client struct {
-	id           string
-	user         string // empty for an anonymous client
-	connectionID string
-	ip           string
-	conn         net.Conn
-	keepAlive    time.Duration
-	will         *Message
-	connectedAt  time.Time
-	lastSeen     atomic.Int64 // Unix nanoseconds
-	session      *session     // set by the login, used by the reader only
+	publisher
+	conn        net.Conn
+	keepAlive   time.Duration
+	will        *Will
+	expiry      *uint32 // of its session in seconds, nil when only the setting limits it
+	window      int     // unacknowledged messages that the client accepts, at most maxInflight
+	connectedAt time.Time
+	lastSeen    atomic.Int64 // Unix nanoseconds
+	session     *session     // set by the login, used by the reader only
 
 	publishLimit   *rate.Limiter // nil means no limit
 	subscribeLimit *rate.Limiter
@@ -43,6 +42,7 @@ type Client struct {
 func newClient(conn net.Conn, config Config, sent *[3]atomic.Uint64) *Client {
 	c := &Client{
 		conn:         conn,
+		window:       maxInflight,
 		connectedAt:  time.Now().UTC(),
 		out:          make(chan []byte, config.MaxQueue),
 		publishes:    make(chan []byte, maxInflight),

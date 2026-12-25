@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ type fakeAuth struct {
 	mu      sync.Mutex
 	allowed map[string]bool // "user topic"
 	panicOn string
+	panics  int
 	broken  error
 }
 
@@ -42,6 +44,7 @@ func (f *fakeAuth) check(user, topic string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.panicOn != "" && topic == f.panicOn {
+		f.panics++
 		panic("test panic")
 	}
 	if !f.allowed[user+" "+topic] {
@@ -58,6 +61,9 @@ type fakeStore struct {
 	messages []Message
 	retained map[string]string
 	clients  map[string]ClientState
+	broken   error // of DeleteRetained
+	hang     chan struct{}
+	hanging  atomic.Int32 // calls of SaveRetained that wait for hang
 }
 
 func (f *fakeStore) StoreMessages(_ context.Context, messages []Message) error {
@@ -68,6 +74,10 @@ func (f *fakeStore) StoreMessages(_ context.Context, messages []Message) error {
 }
 
 func (f *fakeStore) SaveRetained(_ context.Context, m Message) error {
+	if f.hang != nil {
+		f.hanging.Add(1)
+		<-f.hang
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.retained == nil {
@@ -80,8 +90,10 @@ func (f *fakeStore) SaveRetained(_ context.Context, m Message) error {
 func (f *fakeStore) DeleteRetained(_ context.Context, topic string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	delete(f.retained, topic)
-	return nil
+	if f.broken == nil {
+		delete(f.retained, topic)
+	}
+	return f.broken
 }
 
 func (f *fakeStore) SaveClient(_ context.Context, state ClientState) error {

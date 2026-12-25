@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/maphash"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -26,8 +27,17 @@ func (s *Server) PublishMessage(publisherID, name string, payload []byte, qos by
 	return s.publish(nil, Message{Topic: name, Payload: payload, QoS: qos, Retain: retain, ClientID: publisherID, Timestamp: time.Now().UTC()})
 }
 
-// publish is the only way of a message into the broker, for every QoS, wills and the API.
-func (s *Server) publish(from *Client, m Message) error {
+// publisher is who a message or an event comes from. It outlives the connection for a delayed will.
+type publisher struct {
+	id           string // client ID
+	user         string // empty for an anonymous client
+	connectionID string
+	ip           string // empty for a will from before a restart
+}
+
+// publish is the only way of a message into the broker, for every QoS, wills and the API. from is
+// nil for the API.
+func (s *Server) publish(from *publisher, m Message) error {
 	start := time.Now()
 	if err := s.trigger(plugin.EventMessagePublish, from, &m); err != nil {
 		return err
@@ -44,16 +54,30 @@ func (s *Server) publish(from *Client, m Message) error {
 		}
 		s.history.add(m)
 	}
-	m.Retain = false // MQTT-3.3.1-9
-	for _, target := range s.subs.match(m.Topic) {
+	for _, target := range s.subs.match(m.Topic, from) {
 		copied := m
 		copied.QoS = min(m.QoS, target.qos)
+		copied.Retain = m.Retain && target.retainAsPublished // MQTT-3.3.1-9, MQTT-3.3.1-12, MQTT-3.3.1-13
+		copied.Properties = withSubscriptionIDs(m.Properties, target.ids)
 		target.session.deliver(copied)
 	}
 	if s.services.Observer != nil {
 		s.services.Observer.ObserveMessage(len(m.Payload), time.Since(start))
 	}
 	return nil
+}
+
+// withSubscriptionIDs returns the properties with the identifiers of the receiver (MQTT-3.3.4-3).
+func withSubscriptionIDs(properties []byte, ids []uint32) []byte {
+	if len(ids) == 0 {
+		return properties
+	}
+	own := slices.Clone(properties) // the others share the original
+	for _, id := range ids {
+		own = append(own, propSubscriptionID)
+		own = append(own, encodeRemainingLength(int(id))...)
+	}
+	return own
 }
 
 // ApplyRetained takes over a retained message from another node or from the store. An empty
@@ -86,6 +110,32 @@ func (s *Server) setRetained(m Message) {
 	}
 }
 
+// dropExpiredRetained deletes the retained messages whose time is over, unless a newer one took the
+// place in the meantime. After a store error it only cleans the memory and returns false: what is
+// left in the store is loaded and dropped again after a restart.
+func (s *Server) dropExpiredRetained(now time.Time) bool {
+	stored, ok := s.services.Messages != nil, true
+	for _, name := range s.retained.expired(now) {
+		if s.stopping() {
+			break
+		}
+		if err := s.dropRetained(name, now, stored); err != nil {
+			slog.Error("expired retained messages are still in the store", "topic", name, "error", err)
+			stored, ok = false, false
+		}
+	}
+	return ok
+}
+
+func (s *Server) dropRetained(name string, now time.Time, stored bool) error {
+	unlock := s.retained.order.lock(name)
+	defer unlock()
+	if !s.retained.removeExpired(name, now) || !stored {
+		return nil
+	}
+	return s.store(func(ctx context.Context) error { return s.services.Messages.DeleteRetained(ctx, name) })
+}
+
 // mayAdd decides about one filter of a SUBSCRIBE packet.
 func (s *Server) mayAdd(c *Client, filter string, qos byte) error {
 	if err := topic.ValidateFilter(filter); err != nil {
@@ -94,7 +144,7 @@ func (s *Server) mayAdd(c *Client, filter string, qos byte) error {
 	if err := s.authorizeSubscribe(c.session, filter); err != nil {
 		return err
 	}
-	return s.trigger(plugin.EventSubscribe, c, &Message{Topic: filter, QoS: qos})
+	return s.trigger(plugin.EventSubscribe, &c.publisher, &Message{Topic: filter, QoS: qos})
 }
 
 // subscribe adds all filters or, when the store fails, none.
@@ -112,7 +162,7 @@ func (s *Server) subscribe(sess *session, subs []Subscription) error {
 		}
 	}
 	for _, sub := range subs {
-		s.subs.add(sess, sub.Filter, sub.QoS)
+		s.subs.add(sess, sub)
 		if s.cluster != nil {
 			s.cluster.BroadcastSubscription(sess.id, sub.Filter, sub.QoS)
 		}
@@ -155,20 +205,32 @@ func (s *Server) removeSubscription(sess *session, filter string) {
 	}
 }
 
-func (s *Server) sendRetained(c *Client, filter string, qos byte) {
-	if _, _, shared := topic.SplitShared(filter); shared {
+func (s *Server) sendRetained(c *Client, sub Subscription) {
+	if _, _, shared := topic.SplitShared(sub.Filter); shared {
 		return
 	}
-	for _, m := range s.retained.match(filter) {
-		m.QoS = min(m.QoS, qos)
+	t := target{}
+	t.include(sub)
+	for _, m := range s.retained.match(sub.Filter, time.Now()) {
+		m.QoS = min(m.QoS, t.qos)
+		m.Properties = withSubscriptionIDs(m.Properties, t.ids)
 		c.session.deliverRetained(c, m)
 	}
 }
 
 type retainedMessages struct {
 	order    stripes
-	mu       sync.RWMutex // protects messages
+	mu       sync.RWMutex // protects the fields below
 	messages map[string]Message
+	nextEnd  time.Time // no message expires before it, zero when none expires
+}
+
+// earlier returns the first of two times. A zero time means never.
+func earlier(a, b time.Time) time.Time {
+	if a.IsZero() || (!b.IsZero() && b.Before(a)) {
+		return b
+	}
+	return a
 }
 
 func newRetainedMessages() *retainedMessages {
@@ -183,20 +245,52 @@ func (r *retainedMessages) set(m Message) {
 		return
 	}
 	r.messages[m.Topic] = m
+	r.nextEnd = earlier(r.nextEnd, m.ValidUntil)
 }
 
-func (r *retainedMessages) match(filter string) []Message {
+// expired returns the topics of the messages whose time is over. It searches only when there can
+// be one.
+func (r *retainedMessages) expired(now time.Time) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.nextEnd.IsZero() || now.Before(r.nextEnd) {
+		return nil
+	}
+	r.nextEnd = time.Time{}
+	var names []string
+	for name, m := range r.messages {
+		if m.expired(now) {
+			names = append(names, name)
+		} else {
+			r.nextEnd = earlier(r.nextEnd, m.ValidUntil)
+		}
+	}
+	return names
+}
+
+func (r *retainedMessages) removeExpired(name string, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	m, ok := r.messages[name]
+	if !ok || !m.expired(now) {
+		return false
+	}
+	delete(r.messages, name)
+	return true
+}
+
+func (r *retainedMessages) match(filter string, now time.Time) []Message {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if !hasWildcard(filter) {
-		if m, ok := r.messages[filter]; ok {
+		if m, ok := r.messages[filter]; ok && !m.expired(now) {
 			return []Message{m}
 		}
 		return nil
 	}
 	var found []Message
 	for name, m := range r.messages {
-		if topic.Match(filter, name) {
+		if topic.Match(filter, name) && !m.expired(now) {
 			found = append(found, m)
 		}
 	}

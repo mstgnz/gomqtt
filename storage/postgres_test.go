@@ -24,8 +24,12 @@ var backends = []struct {
 	{"mysql", "GOMQTT_TEST_MYSQL", OpenMySQL},
 }
 
+// The first sessionTables of tables belong to the sessions.
+const sessionTables = 4
+
 var tables = []string{
-	"gomqtt_session_messages", "gomqtt_session_subscriptions", "gomqtt_sessions", "gomqtt_audit_logs", "gomqtt_clients", "gomqtt_retained", "gomqtt_messages", "gomqtt_api_keys",
+	"gomqtt_session_wills", "gomqtt_session_messages", "gomqtt_session_subscriptions", "gomqtt_sessions",
+	"gomqtt_audit_logs", "gomqtt_clients", "gomqtt_retained", "gomqtt_messages", "gomqtt_api_keys",
 	"gomqtt_user_roles", "gomqtt_role_permissions", "gomqtt_roles", "gomqtt_permissions", "gomqtt_users",
 }
 
@@ -167,11 +171,12 @@ func TestLargeBatchAndPageLimit(t *testing.T) {
 func TestRetained(t *testing.T) {
 	onEachBackend(t, func(t *testing.T, s *Store) {
 		ctx := t.Context()
-		long := strings.Repeat("x", 60_000)
+		long, until := strings.Repeat("x", 60_000), now().Add(time.Hour)
 		for _, m := range []Message{
 			{Topic: "a/b", Payload: []byte("old"), Timestamp: now()},
-			{Topic: "a/b", Payload: []byte("new"), QoS: 1, ClientID: "c", Timestamp: now()},
+			{Topic: "a/b", Payload: []byte("new"), QoS: 1, ClientID: "c", Timestamp: now(), Properties: []byte{3, 0, 0xff}, ValidUntil: until},
 			{Topic: "A/b", Payload: []byte("other case"), Timestamp: now()},
+			{Topic: long, Payload: []byte("long"), Timestamp: now(), Properties: []byte{1, 1}, ValidUntil: until},
 			{Topic: long, Payload: []byte("long"), Timestamp: now()},
 		} {
 			must(t, s.SaveRetained(ctx, m))
@@ -186,6 +191,12 @@ func TestRetained(t *testing.T) {
 		}
 		if len(got) != 2 || string(got["a/b"].Payload) != "new" || got["a/b"].QoS != 1 || !got["a/b"].Retained || string(got[long].Payload) != "long" {
 			t.Errorf("retained: %d messages, a/b = %+v", len(got), got["a/b"])
+		}
+		if m := got["a/b"]; string(m.Properties) != "\x03\x00\xff" || !m.ValidUntil.Equal(until) {
+			t.Errorf("properties %x, valid until %v", m.Properties, m.ValidUntil)
+		}
+		if m := got[long]; len(m.Properties) != 0 || !m.ValidUntil.IsZero() {
+			t.Errorf("the older message left properties %x, valid until %v", m.Properties, m.ValidUntil)
 		}
 	})
 }

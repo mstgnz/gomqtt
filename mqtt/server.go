@@ -104,6 +104,7 @@ type Server struct {
 	saving   stripes // by client ID: orders the changes of a session and its subscriptions
 	journal  *journal
 	stopped  chan struct{} // closed by Stop
+	sending  chan struct{} // one place per delayed will that is being sent
 	counters counters
 
 	sessionMemory *memoryUse
@@ -115,7 +116,7 @@ type Server struct {
 	clients    map[string]*Client        // the owner of each client ID
 	sessions   map[string]*session       // of connected clients, and persistent ones
 	persistent int                       // number of persistent sessions
-	wg         sync.WaitGroup            // one per listener, per call of serve and for the expiry
+	wg         sync.WaitGroup            // listeners, calls of serve, timers and the wills they send
 }
 
 // NewServer creates the broker. It accepts nobody unless it can check logins or the
@@ -142,6 +143,7 @@ func NewServer(config Config, services Services) (*Server, error) {
 		clients:  make(map[string]*Client),
 		sessions: make(map[string]*session),
 		stopped:  make(chan struct{}),
+		sending:  make(chan struct{}, maxSending),
 
 		sessionMemory: newMemoryUse(config.Sessions.MaxMemory),
 	}
@@ -205,9 +207,8 @@ func (s *Server) Start() error {
 	if s.journal != nil {
 		s.journal.start.Do(func() { go s.journal.run() })
 	}
-	if s.config.Sessions.Expiry > 0 {
-		s.wg.Go(s.runExpiry)
-	}
+	s.wg.Go(s.runExpiry)
+	s.wg.Go(s.runWills)
 	for i, listener := range listeners {
 		if listener == nil {
 			continue
@@ -390,6 +391,7 @@ func (s *Server) Stop(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() {
 		s.wg.Wait()
+		s.storeStale()
 		s.journal.stop()
 		if s.history != nil {
 			s.history.stop()

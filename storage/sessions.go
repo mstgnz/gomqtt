@@ -23,14 +23,26 @@ type Session struct {
 	Username       string // empty for an anonymous client
 	CreatedAt      time.Time
 	DisconnectedAt time.Time // zero while the client is connected
+	Expiry         *uint32   // seconds after the disconnect, nil when only the setting limits it
+	Will           *Will     // nil without a waiting will
 	Subscriptions  []Subscription
 	Messages       []SessionMessage // ordered by Seq
 }
 
+// Will is the will message of a client that is away. Its publisher is the client of the session.
+type Will struct {
+	Message       Message
+	MessageExpiry *uint32 // seconds after the publication, nil for never
+	DueAt         time.Time
+}
+
 // Subscription is a topic filter of a session.
 type Subscription struct {
-	Filter string
-	QoS    byte
+	Filter            string
+	QoS               byte
+	NoLocal           bool
+	RetainAsPublished bool
+	ID                uint32 // 0 without an identifier
 }
 
 // SessionMessageKey names one message of one session.
@@ -47,12 +59,19 @@ type SessionMessage struct {
 	Message  Message // its ClientID is the publisher
 }
 
-// CreateSession stores an empty session. An older one with the same client ID goes away with all
-// it has.
+func numberOrNull(n *uint32) any {
+	if n == nil {
+		return nil
+	}
+	return int64(*n)
+}
+
+// CreateSession stores an empty session without a will. An older one with the same client ID goes
+// away with all it has.
 func (s *Store) CreateSession(ctx context.Context, session Session) error {
 	insert := func(q querier) error {
-		_, err := s.exec(ctx, q, "INSERT INTO gomqtt_sessions (client_id, username, created_at, disconnected_at) VALUES (?, ?, ?, ?)",
-			session.ClientID, textOrNull(session.Username), session.CreatedAt.UTC(), timeOrNull(session.DisconnectedAt))
+		_, err := s.exec(ctx, q, "INSERT INTO gomqtt_sessions (client_id, username, created_at, disconnected_at, expiry_seconds) VALUES (?, ?, ?, ?, ?)",
+			session.ClientID, textOrNull(session.Username), session.CreatedAt.UTC(), timeOrNull(session.DisconnectedAt), numberOrNull(session.Expiry))
 		return err
 	}
 	// Deleting a missing row first would lock a gap in MySQL, and parallel new clients would deadlock.
@@ -71,10 +90,30 @@ func (s *Store) CreateSession(ctx context.Context, session Session) error {
 	return nil
 }
 
-// SaveDisconnect stores when the client went away. A zero time means that it is connected.
-func (s *Store) SaveDisconnect(ctx context.Context, clientID string, at time.Time) error {
-	if _, err := s.exec(ctx, s.db, "UPDATE gomqtt_sessions SET disconnected_at = ? WHERE client_id = ?", timeOrNull(at), clientID); err != nil {
-		return fmt.Errorf("save disconnect: %w", err)
+// UpdateSession replaces the disconnect time, the expiry and the will, all or none. A session that
+// does not exist any more is not an error.
+func (s *Store) UpdateSession(ctx context.Context, session Session) error {
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		found, err := s.exec(ctx, tx, "UPDATE gomqtt_sessions SET disconnected_at = ?, expiry_seconds = ? WHERE client_id = ?",
+			timeOrNull(session.DisconnectedAt), numberOrNull(session.Expiry), session.ClientID)
+		if err != nil || found == 0 {
+			return err
+		}
+		will := session.Will
+		if will == nil {
+			_, err = s.exec(ctx, tx, "DELETE FROM gomqtt_session_wills WHERE client_id = ?", session.ClientID)
+			return err
+		}
+		columns := []string{"due_at", "topic", "payload", "qos", "retained", "properties", "message_expiry_seconds"}
+		_, err = s.exec(ctx, tx, `INSERT INTO gomqtt_session_wills
+			(client_id, due_at, topic, payload, qos, retained, properties, message_expiry_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`+
+			s.dialect.upsert([]string{"client_id"}, columns),
+			session.ClientID, will.DueAt.UTC(), will.Message.Topic, notNil(will.Message.Payload), int(will.Message.QoS), will.Message.Retained,
+			notNil(will.Message.Properties), numberOrNull(will.MessageExpiry))
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("update session: %w", err)
 	}
 	return nil
 }
@@ -115,12 +154,18 @@ func (s *Store) ChangeSubscriptions(ctx context.Context, clientID string, save [
 			}
 		}
 		for chunk := range slices.Chunk(save, insertChunk) {
-			args := make([]any, 0, len(chunk)*4)
+			args := make([]any, 0, len(chunk)*7)
 			for _, sub := range chunk {
-				args = append(args, clientID, topicHash(sub.Filter), sub.Filter, int(sub.QoS))
+				var id *uint32
+				if sub.ID != 0 {
+					id = &sub.ID
+				}
+				args = append(args, clientID, topicHash(sub.Filter), sub.Filter, int(sub.QoS), sub.NoLocal, sub.RetainAsPublished, numberOrNull(id))
 			}
-			if _, err := s.exec(ctx, tx, "INSERT INTO gomqtt_session_subscriptions (client_id, filter_hash, filter, qos) VALUES "+
-				placeholders(len(chunk), "(?, ?, ?, ?)")+s.dialect.upsert([]string{"client_id", "filter_hash"}, []string{"qos"}), args...); err != nil {
+			options := []string{"qos", "no_local", "retain_as_published", "subscription_id"}
+			if _, err := s.exec(ctx, tx, `INSERT INTO gomqtt_session_subscriptions
+				(client_id, filter_hash, filter, qos, no_local, retain_as_published, subscription_id) VALUES `+
+				placeholders(len(chunk), "(?, ?, ?, ?, ?, ?, ?)")+s.dialect.upsert([]string{"client_id", "filter_hash"}, options), args...); err != nil {
 				return err
 			}
 		}
@@ -157,7 +202,7 @@ func (s *Store) ChangeSessionMessages(ctx context.Context, save []SessionMessage
 			if !existing[m.Key.ClientID] {
 				continue
 			}
-			length := len(m.Message.Topic) + len(m.Message.Payload)
+			length := len(m.Message.Topic) + len(m.Message.Payload) + len(m.Message.Properties)
 			if len(chunk) == insertChunk || (len(chunk) > 0 && size+length > insertBytes) {
 				if err := s.saveSessionMessages(ctx, tx, chunk); err != nil {
 					return err
@@ -212,30 +257,31 @@ func (s *Store) saveSessionMessages(ctx context.Context, tx *sql.Tx, messages []
 	if len(messages) == 0 {
 		return nil
 	}
-	args := make([]any, 0, len(messages)*10)
+	args := make([]any, 0, len(messages)*12)
 	for _, m := range messages {
 		var packetID any
 		if m.PacketID != 0 {
 			packetID = int(m.PacketID)
 		}
 		args = append(args, m.Key.ClientID, m.Key.Seq, m.State, packetID, m.Message.Topic, notNil(m.Message.Payload),
-			int(m.Message.QoS), m.Message.Retained, m.Message.ClientID, m.Message.Timestamp.UTC())
+			int(m.Message.QoS), m.Message.Retained, m.Message.ClientID, m.Message.Timestamp.UTC(), notNil(m.Message.Properties), timeOrNull(m.Message.ValidUntil))
 	}
+	changing := []string{"state", "packet_id", "topic", "payload", "properties", "valid_until"}
 	_, err := s.exec(ctx, tx, `INSERT INTO gomqtt_session_messages
-		(client_id, seq, state, packet_id, topic, payload, qos, retained, publisher, published_at) VALUES `+
-		placeholders(len(messages), "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")+
-		s.dialect.upsert([]string{"client_id", "seq"}, []string{"state", "packet_id", "topic", "payload"}), args...)
+		(client_id, seq, state, packet_id, topic, payload, qos, retained, publisher, published_at, properties, valid_until) VALUES `+
+		placeholders(len(messages), "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")+
+		s.dialect.upsert([]string{"client_id", "seq"}, changing), args...)
 	return err
 }
 
-// ListSessions returns every session with its subscriptions and messages, in three queries.
+// ListSessions returns every session with its will, subscriptions and messages, in four queries.
 func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
-	rows, err := s.query(ctx, s.db, "SELECT client_id, username, created_at, disconnected_at FROM gomqtt_sessions")
+	rows, err := s.query(ctx, s.db, "SELECT client_id, username, created_at, disconnected_at, expiry_seconds FROM gomqtt_sessions")
 	if err != nil {
 		return nil, fmt.Errorf("list sessions: %w", err)
 	}
 	sessions, err := collect(rows, func(session *Session) []any {
-		return []any{&session.ClientID, nullText{&session.Username}, &session.CreatedAt, nullTime{&session.DisconnectedAt}}
+		return []any{&session.ClientID, nullText{&session.Username}, &session.CreatedAt, nullTime{&session.DisconnectedAt}, &session.Expiry}
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list sessions: %w", err)
@@ -245,15 +291,36 @@ func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
 		byID[sessions[i].ClientID] = &sessions[i]
 	}
 
+	rows, err = s.query(ctx, s.db, `SELECT client_id, due_at, topic, payload, qos, retained, properties, message_expiry_seconds
+		FROM gomqtt_session_wills`)
+	if err != nil {
+		return nil, fmt.Errorf("list session wills: %w", err)
+	}
+	wills, err := collect(rows, func(w *Will) []any {
+		return []any{&w.Message.ClientID, &w.DueAt, &w.Message.Topic, &w.Message.Payload, &w.Message.QoS, &w.Message.Retained,
+			&w.Message.Properties, &w.MessageExpiry}
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list session wills: %w", err)
+	}
+	for i := range wills {
+		if session := byID[wills[i].Message.ClientID]; session != nil {
+			session.Will = &wills[i]
+		}
+	}
+
 	type subscriptionRow struct {
 		clientID string
 		Subscription
 	}
-	rows, err = s.query(ctx, s.db, "SELECT client_id, filter, qos FROM gomqtt_session_subscriptions")
+	rows, err = s.query(ctx, s.db, `SELECT client_id, filter, qos, no_local, retain_as_published, COALESCE(subscription_id, 0)
+		FROM gomqtt_session_subscriptions`)
 	if err != nil {
 		return nil, fmt.Errorf("list session subscriptions: %w", err)
 	}
-	subscriptions, err := collect(rows, func(r *subscriptionRow) []any { return []any{&r.clientID, &r.Filter, &r.QoS} })
+	subscriptions, err := collect(rows, func(r *subscriptionRow) []any {
+		return []any{&r.clientID, &r.Filter, &r.QoS, &r.NoLocal, &r.RetainAsPublished, &r.ID}
+	})
 	if err != nil {
 		return nil, fmt.Errorf("list session subscriptions: %w", err)
 	}
@@ -263,14 +330,14 @@ func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
 		}
 	}
 
-	rows, err = s.query(ctx, s.db, `SELECT client_id, seq, state, COALESCE(packet_id, 0), topic, payload, qos, retained, publisher, published_at
-		FROM gomqtt_session_messages ORDER BY client_id, seq`)
+	rows, err = s.query(ctx, s.db, `SELECT client_id, seq, state, COALESCE(packet_id, 0), topic, payload, qos, retained, publisher, published_at,
+		properties, valid_until FROM gomqtt_session_messages ORDER BY client_id, seq`)
 	if err != nil {
 		return nil, fmt.Errorf("list session messages: %w", err)
 	}
 	messages, err := collect(rows, func(m *SessionMessage) []any {
 		return []any{&m.Key.ClientID, &m.Key.Seq, &m.State, &m.PacketID, &m.Message.Topic, &m.Message.Payload,
-			&m.Message.QoS, &m.Message.Retained, &m.Message.ClientID, &m.Message.Timestamp}
+			&m.Message.QoS, &m.Message.Retained, &m.Message.ClientID, &m.Message.Timestamp, &m.Message.Properties, nullTime{&m.Message.ValidUntil}}
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list session messages: %w", err)

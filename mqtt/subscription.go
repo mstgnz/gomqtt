@@ -19,12 +19,23 @@ type subscriptions struct {
 type subscription struct {
 	filter   string // without the $share prefix
 	shared   bool
-	sessions map[*session]byte // granted QoS, never empty
+	sessions map[*session]Subscription // never empty
 }
 
+// target is a session that gets a message, with what its matching subscriptions ask for.
 type target struct {
-	session *session
-	qos     byte
+	session           *session
+	qos               byte
+	retainAsPublished bool
+	ids               []uint32 // subscription identifiers
+}
+
+func (t *target) include(options Subscription) {
+	t.qos = max(t.qos, options.QoS)
+	t.retainAsPublished = t.retainAsPublished || options.RetainAsPublished
+	if options.ID != 0 {
+		t.ids = append(t.ids, options.ID)
+	}
 }
 
 func hasWildcard(filter string) bool { return strings.ContainsAny(filter, "+#") }
@@ -44,10 +55,11 @@ func (s *subscriptions) index(filter string) map[string]*subscription {
 	return s.exact
 }
 
-// add also replaces the QoS of an existing subscription (MQTT-3.8.4-3).
-func (s *subscriptions) add(sess *session, filter string, qos byte) {
+// add also replaces the options of an existing subscription (MQTT-3.8.4-3).
+func (s *subscriptions) add(sess *session, options Subscription) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	filter := options.Filter
 	index := s.index(filter)
 	sub := index[filter]
 	if sub == nil {
@@ -55,10 +67,10 @@ func (s *subscriptions) add(sess *session, filter string, qos byte) {
 		if !shared {
 			plain = filter
 		}
-		sub = &subscription{filter: plain, shared: shared, sessions: make(map[*session]byte)}
+		sub = &subscription{filter: plain, shared: shared, sessions: make(map[*session]Subscription)}
 		index[filter] = sub
 	}
-	sub.sessions[sess] = qos
+	sub.sessions[sess] = options
 	if s.bySession[sess] == nil {
 		s.bySession[sess] = make(map[string]*subscription)
 	}
@@ -90,20 +102,26 @@ func (s *subscriptions) has(sess *session, filter string) bool {
 	return ok
 }
 
-// match returns each session once, with the highest QoS of its matching filters. A shared group
-// adds one random member.
-func (s *subscriptions) match(name string) []target {
+// match returns each session once, with the highest QoS and all identifiers of its matching filters.
+// A shared group adds one random member. from is the publisher, nil for a message from the API.
+func (s *subscriptions) match(name string, from *publisher) []target {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	highest := make(map[*session]byte)
+	merged := make(map[*session]target)
 	var targets []target
 	collect := func(sub *subscription) {
 		if sub.shared {
 			targets = append(targets, sub.pick())
 			return
 		}
-		for sess, qos := range sub.sessions {
-			highest[sess] = max(highest[sess], qos)
+		for sess, options := range sub.sessions {
+			if options.NoLocal && from != nil && from.id == sess.id { // MQTT-3.8.3-3
+				continue
+			}
+			t := merged[sess]
+			t.session = sess
+			t.include(options)
+			merged[sess] = t
 		}
 	}
 	if sub := s.exact[name]; sub != nil {
@@ -114,26 +132,28 @@ func (s *subscriptions) match(name string) []target {
 			collect(sub)
 		}
 	}
-	for sess, qos := range highest {
-		targets = append(targets, target{sess, qos})
+	for _, t := range merged {
+		targets = append(targets, t)
 	}
 	return targets
 }
 
 // pick prefers a connected member. Without one the message waits in the session of another.
 func (s *subscription) pick() target {
-	members := make([]target, 0, len(s.sessions))
-	for sess, qos := range s.sessions {
+	members := make([]*session, 0, len(s.sessions))
+	for sess := range s.sessions {
 		if sess.online.Load() {
-			members = append(members, target{sess, qos})
+			members = append(members, sess)
 		}
 	}
 	if len(members) == 0 {
-		for sess, qos := range s.sessions {
-			members = append(members, target{sess, qos})
+		for sess := range s.sessions {
+			members = append(members, sess)
 		}
 	}
-	return members[rand.IntN(len(members))] //nolint:gosec // spreads the load, protects nothing
+	t := target{session: members[rand.IntN(len(members))]} //nolint:gosec // spreads the load, protects nothing
+	t.include(s.sessions[t.session])
+	return t
 }
 
 func (s *subscriptions) filtersOf(sess *session) []string {
