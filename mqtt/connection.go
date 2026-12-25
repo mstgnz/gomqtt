@@ -211,9 +211,7 @@ func (s *Server) handlePacket(c *Client, p *Packet) error {
 	case PUBLISH:
 		return s.handlePublish(c, p)
 	case PUBREL:
-		if m, ok := c.session.takeIncoming(p.MessageID); ok {
-			s.acceptPublish(c, m)
-		}
+		c.session.release(p.MessageID)
 		c.replyPacket(NewPubCompPacket(p.MessageID))
 	case PUBACK:
 		c.session.acknowledged(p.MessageID, QoS1)
@@ -260,9 +258,15 @@ func (s *Server) handlePublish(c *Client, p *Packet) error {
 		s.acceptPublish(c, m)
 		c.replyPacket(NewPubAckPacket(p.MessageID))
 	case QoS2:
-		// The message counts once, at PUBREL. A repeated PUBLISH only gets another PUBREC.
-		if err := c.session.keepIncoming(p.MessageID, m); err != nil {
+		// Method B of MQTT 3.1.1 section 4.3.3: the message goes out at once and its packet ID
+		// stays until PUBREL. A repeated PUBLISH only gets another PUBREC.
+		repeat, err := c.session.isRepeat(p.MessageID, p.Dup)
+		if err != nil {
 			return err
+		}
+		if !repeat {
+			s.acceptPublish(c, m)
+			c.session.delivered(p.MessageID, m)
 		}
 		c.replyPacket(NewPubRecPacket(p.MessageID))
 	}

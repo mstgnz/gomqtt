@@ -129,7 +129,7 @@ func logPanics(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if v := recover(); v != nil {
-				if v != http.ErrAbortHandler {
+				if v != http.ErrAbortHandler { //nolint:errorlint // net/http compares it the same way
 					slog.Error("http handler panic", "path", r.URL.Path, "panic", v,
 						"request_id", middleware.GetReqID(r.Context()), "stack", string(debug.Stack()))
 				}

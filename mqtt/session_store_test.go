@@ -162,13 +162,16 @@ func TestSessionsSurviveARestart(t *testing.T) {
 	sent, received := c.expectMessage("t/1", "sent"), c.expectMessage("t/2", "received")
 	c.send(NewPubRecPacket(received.MessageID))
 	c.expect(PUBREL)
+	watcher := connect(t, s, "watcher")
+	watcher.subscribe(QoS0, "other")
 	c.send(NewPublishPacket("other", []byte("incoming"), QoS2, 9, false, false))
 	c.expect(PUBREC)
+	watcher.expectMessage("other", "incoming")
 	c.leave(s)
 	publishQoS(t, s, "t/3", "queued", QoS1)
 
 	s = restart(t, s, Config{}, services, store)
-	watcher := connect(t, s, "watcher")
+	watcher = connect(t, s, "watcher")
 	watcher.subscribe(QoS0, "other")
 	c = resume(t, s, "c", true)
 	if m := c.expectMessage("t/1", "sent"); !m.Dup || m.MessageID != sent.MessageID {
@@ -181,9 +184,11 @@ func TestSessionsSurviveARestart(t *testing.T) {
 	if queued.Dup || queued.MessageID == sent.MessageID || queued.MessageID == received.MessageID {
 		t.Errorf("queued message after the restart: %+v", queued)
 	}
+	c.send(NewPublishPacket("other", []byte("incoming"), QoS2, 9, true, false))
+	c.expect(PUBREC)
 	c.send(NewPubRelPacket(9))
 	c.expect(PUBCOMP)
-	watcher.expectMessage("other", "incoming")
+	watcher.expectNothing() // it had the message before the restart
 	c.send(NewPubAckPacket(sent.MessageID))
 	c.send(NewPubCompPacket(received.MessageID))
 	c.send(NewPubAckPacket(queued.MessageID))
@@ -302,7 +307,7 @@ func TestMemoryLimitPerUser(t *testing.T) {
 	ann.leave(s)
 
 	incoming := login("incoming", "mallory", false)
-	for i := range 40 { // QoS 2 without PUBREL
+	for i := range 60 { // QoS 2 without PUBREL: their packet IDs need more than the share
 		incoming.send(NewPublishPacket("m1", []byte(big), QoS2, uint16(i+1), false, false))
 		incoming.expect(PUBREC)
 	}
@@ -364,6 +369,44 @@ func TestRefusedMessageDoesNotStopTheJournal(t *testing.T) {
 	}
 	if store.writes != 198 || len(j.pending) != 0 {
 		t.Errorf("%d messages stored, want 198; %d sessions still wait", store.writes, len(j.pending))
+	}
+}
+
+// After a kill the store can still have a packet ID that the client has finished and uses again.
+// Only DUP tells the repeat of an old message from a new one (MQTT-3.3.1-1).
+func TestIncomingPacketIDsAfterACrash(t *testing.T) {
+	stored := StoredSession{SessionState: SessionState{ClientID: "c", DisconnectedAt: time.Now()}}
+	for id := range uint16(2) {
+		stored.Messages = append(stored.Messages, SessionMessage{
+			ClientID: "c", Seq: int64(id + 1), State: MessageIncoming, PacketID: id + 1, Message: Message{QoS: QoS2},
+		})
+	}
+	s := newTestServer(t, Config{}, Services{Sessions: newSessionStore()})
+	if err := s.RestoreSessions([]StoredSession{stored}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	sub := connect(t, s, "sub")
+	sub.subscribe(QoS0, "t")
+	c := resume(t, s, "c", true)
+	send := func(id uint16, payload string, dup bool) {
+		c.send(NewPublishPacket("t", []byte(payload), QoS2, id, dup, false))
+		c.expect(PUBREC)
+	}
+	send(1, "old", true)
+	sub.expectNothing()
+	send(2, "new", false)
+	sub.expectMessage("t", "new")
+	send(2, "new", true)
+	sub.expectNothing()
+	for id := range uint16(2) {
+		c.send(NewPubRelPacket(id + 1))
+		c.expect(PUBCOMP)
+	}
+	if n := s.sessionMemory.used(""); n != 0 {
+		t.Errorf("%d bytes after everything is finished", n)
 	}
 }
 

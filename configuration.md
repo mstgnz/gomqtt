@@ -65,10 +65,15 @@ for it. QoS 0 messages are not kept for a client that is away.
 | `max_memory_mb` | `256` | memory for the unfinished QoS 1 and 2 messages of all sessions. One user can fill a quarter of it |
 
 When the memory or the quarter of a user is full, a session drops its oldest waiting messages. A
-session whose client is away also drops messages that were sent or received only in part. Raise
+session whose client is away also drops messages that were sent but not acknowledged, and the record
+of QoS 2 messages that the client has not finished, so such a message can arrive more than once. Raise
 `max_memory_mb` when all your devices use one username. A connected client can hold up to 100 sent
-and 100 received messages above the limit. That costs no other user messages, but it needs memory:
-`max_connections` and `max_message_size` limit it.
+messages above the limit. That costs no other user messages, but it needs memory: `max_connections`
+and `max_message_size` limit it.
+
+A QoS 2 message from a client goes to the subscribers at once. The broker keeps 256 bytes for it
+until the client finishes it. When the memory is full, a client with more than 100 unfinished QoS 2
+messages is disconnected.
 
 A client can have at most 1000 subscriptions. More get the return code `0x80`.
 

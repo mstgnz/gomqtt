@@ -22,7 +22,7 @@ const (
 	MessageQueued   SessionMessageState = "queued"   // not sent yet, has no packet ID
 	MessageSent     SessionMessageState = "sent"     // the client has not acknowledged it
 	MessageReleased SessionMessageState = "released" // QoS 2 after PUBREC, waits for PUBCOMP
-	MessageIncoming SessionMessageState = "incoming" // QoS 2 from the client, waits for PUBREL
+	MessageIncoming SessionMessageState = "incoming" // QoS 2 from the client, already delivered, waits for PUBREL
 )
 
 // SessionMessage is a message that a session keeps. Seq is its place in the session.
@@ -31,13 +31,14 @@ type SessionMessage struct {
 	Seq      int64
 	State    SessionMessageState
 	PacketID uint16
-	Message  Message // without topic and payload once it is released
+	Message  Message // without topic and payload when it is released or incoming
 }
 
 type entry struct {
 	SessionMessage
-	live    bool // arrived from another client during this connection
-	written bool // the journal has seen it before
+	live     bool // arrived from another client during this connection
+	written  bool // the journal has seen it before
+	restored bool // from the store, which can be a second behind after a crash
 }
 
 func (e *entry) size() int64 {
@@ -159,7 +160,8 @@ func (s *session) forget(e *entry) {
 }
 
 // trim drops the oldest waiting messages until the session fits into its limits. While the client
-// is away, a lack of memory also costs messages that were sent or received only in part.
+// is away, a lack of memory also costs messages that it has not acknowledged, and packet IDs of
+// QoS 2 messages that it has not finished.
 func (s *session) trim(limit int) {
 	for len(s.queue) > 0 && (s.memory.full(s.user) || (limit > 0 && len(s.inflight)+len(s.queue) > limit)) {
 		s.warnFull()
@@ -170,7 +172,7 @@ func (s *session) trim(limit int) {
 	}
 	unfinished := slices.Concat(ordered(s.inflight), ordered(s.incoming))
 	slices.SortStableFunc(unfinished, func(a, b *entry) int { return cmp.Compare(b.size(), a.size()) })
-	for _, e := range unfinished { // released ones are the smallest and go last
+	for _, e := range unfinished { // those without a payload are the smallest and go last
 		if !s.memory.full(s.user) {
 			return
 		}
@@ -256,33 +258,46 @@ func (s *session) received(id uint16) {
 	s.save(e)
 }
 
-// keepIncoming keeps a QoS 2 message until PUBREL. A repeated one changes nothing.
-func (s *session) keepIncoming(id uint16, m Message) error {
+// isRepeat reports whether a QoS 2 message of the client was delivered before. An ID from the
+// store can be out of date after a crash, so there only DUP makes a repeat (MQTT-3.3.1-1).
+// A client has maxInflight IDs for free, more need memory.
+func (s *session) isRepeat(id uint16, dup bool) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, repeated := s.incoming[id]; repeated {
-		return nil
+	if e := s.incoming[id]; e != nil {
+		return dup || !e.restored, nil
 	}
-	if len(s.incoming) >= maxInflight {
-		return errors.New("too many QoS 2 messages without PUBREL")
+	if len(s.incoming) >= maxInflight && s.memory.full(s.user) {
+		return false, errors.New("no memory for more QoS 2 messages without PUBREL")
 	}
+	return false, nil
+}
+
+// delivered keeps the packet ID of a QoS 2 message until PUBREL. It comes after the delivery, so
+// that a crash in between repeats the message and does not lose it.
+func (s *session) delivered(id uint16, m Message) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended {
+		return
+	}
+	if old := s.incoming[id]; old != nil {
+		s.forget(old)
+	}
+	m.Topic, m.Payload = "", nil
 	e := s.newEntry(MessageIncoming, id, m)
 	s.incoming[id] = e
 	s.save(e)
-	return nil
 }
 
-// takeIncoming returns the message of a PUBREL, once.
-func (s *session) takeIncoming(id uint16) (Message, bool) {
+// release handles PUBREL: the client may use the packet ID again.
+func (s *session) release(id uint16) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	e, ok := s.incoming[id]
-	if !ok {
-		return Message{}, false
+	if e, ok := s.incoming[id]; ok {
+		delete(s.incoming, id)
+		s.forget(e)
 	}
-	delete(s.incoming, id)
-	s.forget(e)
-	return e.Message, true
 }
 
 // ordered returns messages in the order of their arrival, the oldest first.
@@ -414,7 +429,7 @@ func (s *session) load(messages []SessionMessage) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, m := range messages {
-		e := &entry{SessionMessage: m, written: true}
+		e := &entry{SessionMessage: m, written: true, restored: true}
 		s.memory.add(s.user, e.size())
 		s.nextSeq = max(s.nextSeq, m.Seq)
 		entries := s.inflight

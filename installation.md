@@ -80,6 +80,21 @@ curl http://localhost:8080/health
 
 Then set `mqtt.tls.enabled` to `true`. Do not use a self-signed certificate for a public broker.
 
+## Run the tests
+
+`make test` runs the tests that need no database. The full check, which also runs on GitHub, needs
+Docker:
+
+```bash
+make tools        # golangci-lint and govulncheck, into bin/
+make test-db      # PostgreSQL and MySQL in containers, on ports 55981 and 55982
+make check        # lint, all tests, coverage, and the compiled broker with the Paho client
+make vuln
+make test-db-down
+```
+
+`make fuzz` feeds the packet parser with random data for one minute.
+
 ## When it does not work
 
 | What you see | Reason |

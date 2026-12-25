@@ -2,8 +2,10 @@ package mqtt
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"testing"
 	"time"
@@ -125,7 +127,7 @@ func (c *testClient) expectClosed() {
 	_ = c.SetReadDeadline(time.Now().Add(testTimeout))
 	if n, err := io.Copy(io.Discard, c); n > 0 {
 		c.t.Fatalf("got %d bytes, want a closed connection", n)
-	} else if e, ok := err.(net.Error); ok && e.Timeout() {
+	} else if errors.Is(err, os.ErrDeadlineExceeded) {
 		c.t.Fatal("connection is still open")
 	}
 }
@@ -170,12 +172,11 @@ func TestPublishReachesSubscribers(t *testing.T) {
 
 	pub.send(NewPublishPacket("a/2", []byte("two"), QoS2, 8, false, false))
 	pub.expect(PUBREC)
-	sub.expectNothing()                                                    // QoS 2 counts at PUBREL
+	m = sub.expectMessage("a/2", "two")
 	pub.send(NewPublishPacket("a/2", []byte("two"), QoS2, 8, true, false)) // a repeat is not a second message
 	pub.expect(PUBREC)
 	pub.send(NewPubRelPacket(8))
 	pub.expect(PUBCOMP)
-	m = sub.expectMessage("a/2", "two")
 	sub.send(NewPubRecPacket(m.MessageID))
 	sub.expect(PUBREL)
 	sub.send(NewPubCompPacket(m.MessageID))

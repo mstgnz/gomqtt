@@ -2,6 +2,7 @@ package mqtt
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"testing"
 )
@@ -236,7 +237,7 @@ func TestReadPacketError(t *testing.T) {
 	t.Run("Empty reader", func(t *testing.T) {
 		reader := bytes.NewReader([]byte{})
 		_, err := ReadPacket(reader)
-		if err != io.EOF {
+		if !errors.Is(err, io.EOF) {
 			t.Errorf("Expected EOF error, got %v", err)
 		}
 	})
@@ -245,7 +246,7 @@ func TestReadPacketError(t *testing.T) {
 		// First byte of a CONNECT packet but nothing else
 		reader := bytes.NewReader([]byte{0x10})
 		_, err := ReadPacket(reader)
-		if err != io.EOF {
+		if !errors.Is(err, io.EOF) {
 			t.Errorf("Expected EOF error for truncated packet, got %v", err)
 		}
 	})

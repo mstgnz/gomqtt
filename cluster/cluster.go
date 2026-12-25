@@ -151,7 +151,7 @@ func (c *Cluster) Start() error {
 	// Create the memberlist
 	ml, err := memberlist.Create(config)
 	if err != nil {
-		return fmt.Errorf("failed to create memberlist: %v", err)
+		return fmt.Errorf("failed to create memberlist: %w", err)
 	}
 	c.memberlist = ml
 
@@ -197,7 +197,7 @@ func (c *Cluster) Stop() error {
 		}
 
 		if err := c.memberlist.Shutdown(); err != nil {
-			return fmt.Errorf("failed to shutdown memberlist: %v", err)
+			return fmt.Errorf("failed to shutdown memberlist: %w", err)
 		}
 	}
 

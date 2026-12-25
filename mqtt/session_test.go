@@ -116,6 +116,7 @@ func TestIncomingQoS2SurvivesAReconnect(t *testing.T) {
 	c := resume(t, s, "c", false)
 	c.send(NewPublishPacket("t", []byte("x"), QoS2, 7, false, false))
 	c.expect(PUBREC)
+	sub.expectMessage("t", "x")
 	_ = c.Close()
 
 	c = resume(t, s, "c", true)
@@ -125,8 +126,86 @@ func TestIncomingQoS2SurvivesAReconnect(t *testing.T) {
 	c.expect(PUBCOMP)
 	c.send(NewPubRelPacket(7)) // the client did not see PUBCOMP
 	c.expect(PUBCOMP)
-	sub.expectMessage("t", "x")
 	sub.expectNothing()
+	c.send(NewPublishPacket("t", []byte("y"), QoS2, 7, false, false)) // the ID is free again
+	c.expect(PUBREC)
+	sub.expectMessage("t", "y")
+}
+
+// A message that failed before it reached anybody is not a repeat when the client sends it again.
+func TestFailedQoS2MessageCanBeSentAgain(t *testing.T) {
+	auth := newFakeAuth()
+	auth.set("ann", "t", true)
+	auth.panicOn = "t"
+	s := startServer(t, Config{AllowAnonymous: true}, Services{Authenticator: auth, Authorizer: auth})
+	login := func(id string) *testClient {
+		c := dial(t, s)
+		c.login(NewConnectPacket(id, "ann", []byte("secret"), false), ConnAccepted)
+		return c
+	}
+	c := login("c")
+	c.send(NewPublishPacket("t", []byte("x"), QoS2, 7, false, false))
+	c.expectClosed()
+	eventually(t, "client removed", func() bool { return s.ClientCount() == 0 })
+	auth.mu.Lock()
+	auth.panicOn = ""
+	auth.mu.Unlock()
+
+	sub := login("sub")
+	sub.subscribe(QoS0, "t")
+	c = login("c")
+	c.send(NewPublishPacket("t", []byte("x"), QoS2, 7, true, false))
+	c.expect(PUBREC)
+	sub.expectMessage("t", "x")
+}
+
+// MQTT 3.1.1 has no limit for unfinished messages, and libraries such as Paho send all they have.
+func TestManyUnfinishedIncomingMessages(t *testing.T) {
+	const count = 3 * maxInflight
+	s := startServer(t, Config{}, Services{})
+	sub := connect(t, s, "sub")
+	sub.subscribe(QoS0, "t")
+	c := resume(t, s, "c", false)
+	for i := range count {
+		c.send(NewPublishPacket("t", []byte(strconv.Itoa(i)), QoS2, uint16(i+1), false, false))
+		c.expect(PUBREC)
+		sub.expectMessage("t", strconv.Itoa(i))
+	}
+	if n := s.sessionMemory.used(""); n != count*messageOverhead {
+		t.Errorf("%d bytes for %d packet IDs", n, count)
+	}
+	for i := range count {
+		c.send(NewPublishPacket("t", []byte(strconv.Itoa(i)), QoS2, uint16(i+1), true, false))
+		c.expect(PUBREC)
+		c.send(NewPubRelPacket(uint16(i + 1)))
+		c.expect(PUBCOMP)
+	}
+	sub.expectNothing()
+	if n := s.sessionMemory.used(""); n != 0 {
+		t.Errorf("%d bytes after everything is finished", n)
+	}
+}
+
+// Packet IDs count in the memory of the user. The first maxInflight of a client are always free.
+func TestUnfinishedIncomingMessagesHaveALimit(t *testing.T) {
+	const share = maxInflight + 50
+	for name, test := range map[string]struct {
+		share int64
+		want  int
+	}{"memory for more": {share, share + 1}, "no memory": {10, maxInflight}} {
+		t.Run(name, func(t *testing.T) {
+			s := startServer(t, Config{Sessions: Sessions{MaxMemory: userShare * test.share * messageOverhead}}, Services{})
+			c := connect(t, s, "c")
+			for i := range test.want {
+				c.send(NewPublishPacket("t", nil, QoS2, uint16(i+1), false, false))
+				c.expect(PUBREC)
+			}
+			c.send(NewPublishPacket("t", nil, QoS2, 1, true, false)) // a repeat needs no memory
+			c.expect(PUBREC)
+			c.send(NewPublishPacket("t", nil, QoS2, uint16(test.want+1), false, false))
+			c.expectClosed()
+		})
+	}
 }
 
 func TestSlowClientKeepsItsMessages(t *testing.T) {

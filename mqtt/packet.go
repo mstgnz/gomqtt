@@ -760,7 +760,9 @@ func parseConnect(packet *Packet, data []byte, flags byte) (*Packet, error) {
 
 // parseConnAck parses a CONNACK packet
 func parseConnAck(packet *Packet, data []byte, flags byte) (*Packet, error) {
-	if len(data) != 2 {
+	if len(data) != 2 || data[0] > 1 || // bits 7-1 are reserved
+		data[1] > ConnRefusedNotAuthorized ||
+		(data[0] == 1 && data[1] != ConnAccepted) { // MQTT-3.2.2-4
 		return nil, ErrInvalidPacket
 	}
 
@@ -864,7 +866,7 @@ func parseSubscribe(packet *Packet, data []byte, flags byte) (*Packet, error) {
 
 // parseSubAck parses a SUBACK packet
 func parseSubAck(packet *Packet, data []byte, flags byte) (*Packet, error) {
-	if len(data) < 2 { // At least message ID
+	if len(data) < 3 { // Message ID and one return code
 		return nil, ErrInvalidPacket
 	}
 
@@ -872,6 +874,11 @@ func parseSubAck(packet *Packet, data []byte, flags byte) (*Packet, error) {
 
 	// Return codes
 	packet.QoSs = data[2:] // Using QoSs field to store return codes
+	for _, code := range packet.QoSs {
+		if code > QoS2 && code != subscribeFailure { // MQTT-3.9.3-2
+			return nil, ErrInvalidPacket
+		}
+	}
 
 	return packet, nil
 }

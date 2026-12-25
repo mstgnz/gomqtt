@@ -1,0 +1,22 @@
+version: "2"
+
+linters:
+  enable:
+    - bodyclose
+    - errorlint
+  exclusions:
+    # Not connected to the broker, see "What does not work yet" in the README.
+    paths:
+      - ^plugins/auth_http/
+      - ^plugins/bridge/
+      - ^plugins/ratelimit/
+      - ^plugins/transform/
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

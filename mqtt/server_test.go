@@ -241,7 +241,7 @@ func TestWebSocketClientsBehindAProxy(t *testing.T) {
 	url := "ws://" + s.Addrs()[1].String() + "/mqtt"
 	open := func(visitor string) (*websocket.Conn, int) {
 		t.Helper()
-		ws, response, err := (&websocket.Dialer{}).Dial(url, http.Header{"X-Forwarded-For": {visitor}})
+		ws, response, err := (&websocket.Dialer{}).Dial(url, http.Header{"X-Forwarded-For": {visitor}}) //nolint:bodyclose // Dial has read it
 		if err != nil {
 			if response == nil {
 				t.Fatalf("visitor %s: %v", visitor, err)
@@ -446,7 +446,7 @@ func TestWebSocket(t *testing.T) {
 		if origin != "" {
 			header.Set("Origin", origin)
 		}
-		ws, response, err := dialer.Dial(url, header)
+		ws, response, err := dialer.Dial(url, header) //nolint:bodyclose // Dial has read it
 		if (err == nil) != allowed {
 			t.Fatalf("origin %q: error %v", origin, err)
 		}
