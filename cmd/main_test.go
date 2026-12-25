@@ -284,12 +284,29 @@ func TestSessionsSurviveARestart(t *testing.T) {
 				}
 				return c
 			}
+			connected := func() string {
+				t.Helper()
+				for line := range strings.Lines(string(call(t, "GET", ports["metrics"], "/metrics", "", "", http.StatusOK))) {
+					if count, ok := strings.CutPrefix(line, "gomqtt_connected_clients "); ok {
+						return count
+					}
+				}
+				t.Fatal("no metric for the connected clients")
+				return ""
+			}
 			leave := func(c *mqttClient) {
 				t.Helper()
+				before := connected()
 				c.send(mqtt.NewDisconnectPacket())
 				_ = c.SetReadDeadline(time.Now().Add(waitTimeout))
 				if _, err := io.Copy(io.Discard, c); err != nil && errors.Is(err, os.ErrDeadlineExceeded) {
 					t.Fatal("the broker does not close the connection")
+				}
+				// The session loses its client after that. A message in between counts as sent.
+				for deadline := time.Now().Add(waitTimeout); connected() == before; time.Sleep(5 * time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatal("the broker does not forget the connection")
+					}
 				}
 			}
 
