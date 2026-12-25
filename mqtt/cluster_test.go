@@ -37,7 +37,7 @@ func TestClusterHearsLocalChanges(t *testing.T) {
 	if err := s.Start(); err != nil {
 		t.Fatal(err)
 	}
-	s.ApplyRetained("remote", []byte("x"), QoS0) // must not go back to the cluster
+	s.ApplyRetained(Message{Topic: "remote", Payload: []byte("x")}) // must not go back to the cluster
 
 	c := connect(t, s, "c")
 	c.subscribe(QoS1, "a", "b")

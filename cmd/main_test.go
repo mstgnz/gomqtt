@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/mstgnz/gomqtt/auth"
@@ -215,6 +217,139 @@ func newDatabase(t *testing.T) object {
 	settings := conn.Config()
 	t.Setenv("GOMQTT_DATABASE_PASSWORD", settings.Password)
 	return object{"host": settings.Host, "port": settings.Port, "user": settings.User, "db_name": name, "ssl_mode": "disable"}
+}
+
+// newMySQLDatabase does the same with GOMQTT_TEST_MYSQL, whose user must be allowed to do it.
+func newMySQLDatabase(t *testing.T) object {
+	t.Helper()
+	dsn := os.Getenv("GOMQTT_TEST_MYSQL")
+	if dsn == "" {
+		t.Skip("GOMQTT_TEST_MYSQL is not set")
+	}
+	settings, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		t.Fatal("GOMQTT_TEST_MYSQL is invalid")
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		t.Fatal("GOMQTT_TEST_MYSQL is invalid")
+	}
+	name := "gomqtt_test_" + strings.ToLower(rand.Text())
+	if _, err := db.ExecContext(t.Context(), "CREATE DATABASE "+name); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
+		defer cancel()
+		if _, err := db.ExecContext(ctx, "DROP DATABASE "+name); err != nil {
+			t.Error(err)
+		}
+		_ = db.Close()
+	})
+	host, port, err := net.SplitHostPort(settings.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	number, err := strconv.Atoi(port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOMQTT_DATABASE_PASSWORD", settings.Passwd)
+	return object{"host": host, "port": number, "user": settings.User, "db_name": name}
+}
+
+// A client without a clean session gets what it missed, also when the broker was restarted.
+func TestSessionsSurviveARestart(t *testing.T) {
+	for kind, database := range map[string]func(*testing.T) object{config.Postgres: newDatabase, config.MySQL: newMySQLDatabase} {
+		t.Run(kind, func(t *testing.T) {
+			path, ports := setup(t, func(cfg object) {
+				cfg["database"] = database(t)
+				cfg["storage"] = object{"enabled": true, "type": kind}
+			})
+			password := rand.Text()
+			if err := run(t.Context(), []string{"user", "create", "-config", path, "-admin", "root"}, strings.NewReader(password+"\n"), io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			device := func(username string, wantPresent byte) *mqttClient {
+				t.Helper()
+				conn, err := net.Dial("tcp", address(ports["mqtt"]))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = conn.Close() })
+				c := &mqttClient{t, conn}
+				c.send(mqtt.NewConnectPacket(username+"-device", username, []byte(password), false))
+				if ack := c.expect(mqtt.CONNACK); ack.ReturnCode != mqtt.ConnAccepted || ack.ConnectFlags != wantPresent {
+					t.Fatalf("CONNACK code %d, session present %d, want %d", ack.ReturnCode, ack.ConnectFlags, wantPresent)
+				}
+				return c
+			}
+			leave := func(c *mqttClient) {
+				t.Helper()
+				c.send(mqtt.NewDisconnectPacket())
+				_ = c.SetReadDeadline(time.Now().Add(waitTimeout))
+				if _, err := io.Copy(io.Discard, c); err != nil && errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatal("the broker does not close the connection")
+				}
+			}
+
+			stop := begin(t, path, ports["metrics"])
+			c := device("root", 0)
+			c.subscribe("alarm/#")
+			sender := dial(t, ports["mqtt"], "sender", "root", password, mqtt.ConnAccepted)
+			sender.send(mqtt.NewPublishPacket("alarm/1", []byte("sent"), 1, 1, false, false))
+			sender.expect(mqtt.PUBACK)
+			sender.send(mqtt.NewPublishPacket("status", []byte("on"), 1, 3, false, true))
+			sender.expect(mqtt.PUBACK)
+			sent := c.expect(mqtt.PUBLISH) // not acknowledged
+			leave(c)
+			sender.send(mqtt.NewPublishPacket("alarm/2", []byte("missed"), 1, 2, false, false))
+			sender.expect(mqtt.PUBACK)
+			stop()
+
+			stop = begin(t, path, ports["metrics"])
+			c = device("root", 1)
+			if p := c.expect(mqtt.PUBLISH); !p.Dup || p.MessageID != sent.MessageID || string(p.Payload) != "sent" {
+				t.Errorf("unacknowledged message after the restart: %+v", p)
+			}
+			missed := c.expect(mqtt.PUBLISH)
+			if missed.Dup || string(missed.Payload) != "missed" {
+				t.Errorf("missed message after the restart: %+v", missed)
+			}
+			c.send(mqtt.NewPubAckPacket(sent.MessageID))
+			c.send(mqtt.NewPubAckPacket(missed.MessageID))
+			leave(c)
+
+			// The session of a deleted user does not wait for a new user with the same name.
+			var login struct{ Token string }
+			if err := json.Unmarshal(call(t, "POST", ports["api"], "/api/login", "", `{"username":"root","password":"`+password+`"}`, http.StatusOK), &login); err != nil {
+				t.Fatal(err)
+			}
+			ann := `{"username":"ann","password":"` + password + `"}`
+			call(t, "POST", ports["api"], "/api/users", login.Token, ann, http.StatusCreated)
+			leave(device("ann", 0))
+			leave(device("ann", 1))
+			call(t, "DELETE", ports["api"], "/api/users/ann", login.Token, "", http.StatusNoContent)
+			call(t, "POST", ports["api"], "/api/users", login.Token, ann, http.StatusCreated)
+			leave(device("ann", 0))
+
+			// A retained message from before the restart is kept like any other one.
+			c = device("root", 1)
+			c.subscribe("status")
+			retained := c.expect(mqtt.PUBLISH) // not acknowledged
+			leave(c)
+			stop()
+
+			begin(t, path, ports["metrics"])
+			c = device("root", 1)
+			if p := c.expect(mqtt.PUBLISH); !p.Dup || !p.Retain || p.MessageID != retained.MessageID || p.TopicName != "status" {
+				t.Errorf("retained message after the restart: %+v", p)
+			}
+			c.send(mqtt.NewPubAckPacket(retained.MessageID))
+			c.send(mqtt.NewPingReqPacket())
+			c.expect(mqtt.PINGRESP) // nothing is sent a second time
+		})
+	}
 }
 
 func TestBrokerWithEverything(t *testing.T) {

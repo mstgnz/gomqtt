@@ -265,7 +265,7 @@ func TestManyRetainedMessagesReachTheSubscriber(t *testing.T) {
 	const count = 1000
 	s := startServer(t, Config{MaxQueue: 5}, Services{})
 	for i := range count {
-		s.ApplyRetained("r/"+strconv.Itoa(i), []byte("x"), QoS1)
+		s.ApplyRetained(Message{Topic: "r/" + strconv.Itoa(i), Payload: []byte("x"), QoS: QoS1})
 	}
 	c := connect(t, s, "c")
 	c.send(NewSubscribePacket([]string{"r/#"}, []byte{QoS1}, 1))

@@ -43,13 +43,44 @@ Secrets belong here and not in the JSON file.
 | `max_connections` | `1000` | open network connections over all listeners, also before the login |
 | `max_message_size` | `16384` | bytes of a packet after its fixed header |
 | `allow_anonymous` | `false` | accept clients without a username, see below |
-| `max_queue_size` | `100` | messages that wait for one slow client |
+| `max_queue_size` | `100` | messages that wait for one slow client. When it is full, QoS 0 is dropped and QoS 1 and 2 close the connection |
 | `retain_available` | `true` | store retained messages |
 | `rate_limiting.enabled` | `true` | |
 | `rate_limiting.connect_limit` | `5` | new connections per second and IP address, 0 = no limit |
 | `rate_limiting.publish_limit` | `100` | messages per second and client |
 | `rate_limiting.subscribe_limit` | `20` | topic filters per second and client |
 | `rate_limiting.burst_multiplier` | `2` | burst size as a multiple of the limit |
+
+### mqtt.sessions
+
+A client that connects with clean session off has a persistent session. The broker keeps its
+subscriptions and its unfinished messages while it is away, and collects new QoS 1 and 2 messages
+for it. QoS 0 messages are not kept for a client that is away.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `expiry` | `168` | hours after the disconnect until a session ends, 0 = never |
+| `max_sessions` | `10000` | persistent sessions. A client that needs one more is refused with return code 3 |
+| `max_messages` | `1000` | waiting messages per session. A new one replaces the oldest |
+| `max_memory_mb` | `256` | memory for the unfinished QoS 1 and 2 messages of all sessions. One user can fill a quarter of it |
+
+When the memory or the quarter of a user is full, a session drops its oldest waiting messages. A
+session whose client is away also drops messages that were sent or received only in part. Raise
+`max_memory_mb` when all your devices use one username. A connected client can hold up to 100 sent
+and 100 received messages above the limit. That costs no other user messages, but it needs memory:
+`max_connections` and `max_message_size` limit it.
+
+A client can have at most 1000 subscriptions. More get the return code `0x80`.
+
+With storage on, sessions survive a restart. A normal stop writes everything. The broker writes
+messages about once per second, so after a crash or a kill the messages of the last second can be
+missing or arrive twice, also with QoS 2. With storage off or in a cluster, sessions are only in
+memory and end when the broker stops.
+
+A session belongs to the user who created it. Another user with the same client ID is refused with
+return code 2. Clients without a username count as one user, so each of them can take over the
+session of another one by its client ID. When a user loses a right, the subscriptions and waiting
+messages that need it are removed. When a user is deleted, the sessions are deleted too.
 
 ### mqtt.tls
 

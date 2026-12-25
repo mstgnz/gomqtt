@@ -25,7 +25,7 @@ var backends = []struct {
 }
 
 var tables = []string{
-	"gomqtt_audit_logs", "gomqtt_clients", "gomqtt_retained", "gomqtt_messages", "gomqtt_api_keys",
+	"gomqtt_session_messages", "gomqtt_session_subscriptions", "gomqtt_sessions", "gomqtt_audit_logs", "gomqtt_clients", "gomqtt_retained", "gomqtt_messages", "gomqtt_api_keys",
 	"gomqtt_user_roles", "gomqtt_role_permissions", "gomqtt_roles", "gomqtt_permissions", "gomqtt_users",
 }
 

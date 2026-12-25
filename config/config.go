@@ -26,7 +26,11 @@ const (
 	MySQL    = "mysql"
 )
 
-const minSecretLength = 32
+const (
+	minSecretLength    = 32
+	maxSessionExpiry   = 100 * 365 * 24 // hours; far more would overflow a time.Duration
+	maxSessionMemoryMB = 1 << 20
+)
 
 // Config represents the broker configuration
 type Config struct {
@@ -67,9 +71,18 @@ type MQTT struct {
 	AllowAnonymous  bool         `json:"allow_anonymous"`
 	MaxQueueSize    int          `json:"max_queue_size"` // messages that wait for one slow client
 	RetainAvailable bool         `json:"retain_available"`
+	Sessions        Sessions     `json:"sessions"`
 	RateLimiting    RateLimiting `json:"rate_limiting"`
 	TLS             TLS          `json:"tls"`
 	WebSocket       WebSocket    `json:"websocket"`
+}
+
+// Sessions limits what the broker keeps for clients that connect without a clean session.
+type Sessions struct {
+	Expiry      int `json:"expiry"`        // in hours after the disconnect, 0 = never
+	MaxSessions int `json:"max_sessions"`  // persistent sessions
+	MaxMessages int `json:"max_messages"`  // waiting messages per session
+	MaxMemoryMB int `json:"max_memory_mb"` // for the messages of all sessions
 }
 
 // RateLimiting holds operations per second. 0 means no limit.
@@ -193,6 +206,7 @@ func DefaultConfig() *Config {
 	cfg.MQTT = MQTT{
 		Host: "0.0.0.0", Port: 1883,
 		MaxConnections: 1000, MaxMessageSize: 16384, MaxQueueSize: 100, RetainAvailable: true,
+		Sessions:     Sessions{Expiry: 168, MaxSessions: 10_000, MaxMessages: 1000, MaxMemoryMB: 256},
 		RateLimiting: RateLimiting{Enabled: true, ConnectLimit: 5, PublishLimit: 100, SubscribeLimit: 20, BurstMultiplier: 2},
 		TLS:          TLS{Port: 8883, CertFile: "certs/server.crt", KeyFile: "certs/server.key", CACertFile: "certs/ca.crt"},
 		WebSocket:    WebSocket{Enabled: true, Host: "0.0.0.0", Port: 9001, Path: "/mqtt"},
@@ -308,6 +322,11 @@ func (c *Config) Validate() error {
 	check(c.MQTT.MaxConnections > 0, "mqtt.max_connections must be positive")
 	check(c.MQTT.MaxMessageSize > 0, "mqtt.max_message_size must be positive")
 	check(c.MQTT.MaxQueueSize > 0, "mqtt.max_queue_size must be positive")
+	sessions := c.MQTT.Sessions
+	check(sessions.Expiry >= 0 && sessions.Expiry <= maxSessionExpiry, "mqtt.sessions.expiry must be 0 to %d hours", maxSessionExpiry)
+	check(sessions.MaxSessions > 0, "mqtt.sessions.max_sessions must be positive")
+	check(sessions.MaxMessages > 0, "mqtt.sessions.max_messages must be positive")
+	check(sessions.MaxMemoryMB > 0 && sessions.MaxMemoryMB <= maxSessionMemoryMB, "mqtt.sessions.max_memory_mb must be 1 to %d", maxSessionMemoryMB)
 	check(strings.HasPrefix(c.MQTT.WebSocket.Path, "/") && !strings.ContainsAny(c.MQTT.WebSocket.Path, "{} "), "mqtt.websocket.path must start with /")
 	check(!c.MQTT.TLS.RequireClientCert || c.MQTT.TLS.CACertFile != "", "mqtt.tls.require_client_cert needs ca_cert_file")
 	check(!c.Metrics.Enabled || c.Metrics.SystemMetricsInterval > 0, "metrics.system_metrics_interval must be positive")

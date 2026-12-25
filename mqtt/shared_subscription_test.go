@@ -44,7 +44,7 @@ func TestSharedGroupGetsEachMessageOnce(t *testing.T) {
 
 func TestSharedSubscriptionGetsNoRetainedMessage(t *testing.T) {
 	s := startServer(t, Config{}, Services{})
-	s.ApplyRetained("t", []byte("x"), QoS0)
+	s.ApplyRetained(Message{Topic: "t", Payload: []byte("x")})
 	c := connect(t, s, "c")
 	c.subscribe(QoS0, "$share/group/t")
 	c.expectNothing()

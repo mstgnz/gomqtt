@@ -12,6 +12,9 @@ import (
 // 0x04. Any other error means that the check did not work, and the client gets 0x03.
 var ErrBadCredentials = errors.New("bad username or password")
 
+// ErrRefused is what a SessionContentStore returns for a message that it can never store.
+var ErrRefused = errors.New("the store refuses the message")
+
 // Message is an application message.
 type Message struct {
 	Topic     string
@@ -55,6 +58,44 @@ type ClientStore interface {
 	SaveClient(ctx context.Context, state ClientState) error
 }
 
+// Subscription is one topic filter of a session.
+type Subscription struct {
+	Filter string
+	QoS    byte
+}
+
+// SessionState is a persistent session without its content.
+type SessionState struct {
+	ClientID       string
+	Username       string // empty for an anonymous client
+	CreatedAt      time.Time
+	DisconnectedAt time.Time // zero while the client is connected
+}
+
+// StoredSession is a persistent session with its messages ordered by Seq.
+type StoredSession struct {
+	SessionState
+	Subscriptions []Subscription
+	Messages      []SessionMessage
+}
+
+// SessionStore keeps the persistent sessions, so that they survive a restart.
+type SessionStore interface {
+	// CreateSession also deletes what an earlier session of the client ID left behind.
+	CreateSession(ctx context.Context, state SessionState) error
+	SaveDisconnect(ctx context.Context, clientID string, at time.Time) error
+	DeleteSession(ctx context.Context, clientID string) error
+	SessionContentStore
+}
+
+// SessionContentStore changes what a session holds. Both calls do all or nothing.
+type SessionContentStore interface {
+	ChangeSubscriptions(ctx context.Context, clientID string, save []Subscription, remove []string) error
+	// ChangeMessages leaves out messages of sessions that do not exist any more. ErrRefused means
+	// that a message can never be stored, any other error that a later try may work.
+	ChangeMessages(ctx context.Context, save []SessionMessage, remove []MessageKey) error
+}
+
 // EventSink receives broker events. An error refuses a connect, publish or subscribe.
 type EventSink interface {
 	TriggerEvent(event *plugin.Context) []error
@@ -73,5 +114,6 @@ type Services struct {
 	Authorizer    Authorizer
 	Messages      MessageStore
 	Clients       ClientStore
+	Sessions      SessionStore // nil keeps persistent sessions in memory only
 	Events        EventSink
 }

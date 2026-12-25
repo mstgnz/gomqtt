@@ -21,7 +21,7 @@ func TestClusterSharesRetainedMessages(t *testing.T) {
 		}
 		node := cluster.NewCluster(name, "127.0.0.1", port, port+1, seeds, time.Second)
 		node.RegisterCallbacks(nil, nil, func(topic string, payload []byte, qos byte, _ bool) {
-			server.ApplyRetained(topic, payload, qos)
+			server.ApplyRetained(mqtt.Message{Topic: topic, Payload: payload, QoS: qos})
 		})
 		if err := node.Start(); err != nil {
 			t.Fatal(err)

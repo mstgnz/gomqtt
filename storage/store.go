@@ -38,6 +38,7 @@ type dialect struct {
 	rebind          func(query string) string
 	upsert          func(keys, columns []string) string
 	violation       func(error) constraint
+	refused         func(error) bool // the data is not acceptable, a retry cannot help
 	lock, unlock    func(context.Context, *sql.Conn) error
 }
 

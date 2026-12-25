@@ -47,15 +47,19 @@ func (s *Server) publish(from *Client, m Message) error {
 	for _, target := range s.subs.match(m.Topic) {
 		copied := m
 		copied.QoS = min(m.QoS, target.qos)
-		target.client.deliver(copied)
+		target.session.deliver(copied)
 	}
 	return nil
 }
 
 // ApplyRetained takes over a retained message from another node or from the store. An empty
-// payload removes it.
-func (s *Server) ApplyRetained(name string, payload []byte, qos byte) {
-	s.retained.set(Message{Topic: name, Payload: payload, QoS: qos, Retain: true})
+// payload removes it. Without a timestamp the message counts as new.
+func (s *Server) ApplyRetained(m Message) {
+	m.Retain = true
+	if m.Timestamp.IsZero() {
+		m.Timestamp = time.Now().UTC()
+	}
+	s.retained.set(m)
 }
 
 func (s *Server) setRetained(m Message) {
@@ -78,31 +82,72 @@ func (s *Server) setRetained(m Message) {
 	}
 }
 
-func (s *Server) subscribe(c *Client, filter string, qos byte) error {
+// mayAdd decides about one filter of a SUBSCRIBE packet.
+func (s *Server) mayAdd(c *Client, filter string, qos byte) error {
 	if err := topic.ValidateFilter(filter); err != nil {
 		return err
 	}
-	if err := s.authorizeSubscribe(c, filter); err != nil {
+	if err := s.authorizeSubscribe(c.session, filter); err != nil {
 		return err
 	}
-	if err := s.trigger(plugin.EventSubscribe, c, &Message{Topic: filter, QoS: qos}); err != nil {
-		return err
+	return s.trigger(plugin.EventSubscribe, c, &Message{Topic: filter, QoS: qos})
+}
+
+// subscribe adds all filters or, when the store fails, none.
+func (s *Server) subscribe(sess *session, subs []Subscription) error {
+	if len(subs) == 0 {
+		return nil
 	}
-	s.subs.add(c, filter, qos)
-	// RecheckUser may have run between the check and add.
-	if err := s.authorizeSubscribe(c, filter); err != nil {
-		s.subs.remove(c, filter)
-		return err
+	unlock := s.saving.lock(sess.id) // memory and store change in the same order
+	defer unlock()
+	if sess.journal != nil {
+		if err := s.store(func(ctx context.Context) error {
+			return s.services.Sessions.ChangeSubscriptions(ctx, sess.id, subs, nil)
+		}); err != nil {
+			return err
+		}
 	}
-	if s.cluster != nil {
-		s.cluster.BroadcastSubscription(c.id, filter, qos)
+	for _, sub := range subs {
+		s.subs.add(sess, sub.Filter, sub.QoS)
+		if s.cluster != nil {
+			s.cluster.BroadcastSubscription(sess.id, sub.Filter, sub.QoS)
+		}
 	}
 	return nil
 }
 
-func (s *Server) unsubscribe(c *Client, filter string) {
-	if s.subs.remove(c, filter) && s.cluster != nil {
-		s.cluster.BroadcastUnsubscription(c.id, filter)
+// unsubscribe removes the filters that the session has. With force they also go when the store
+// fails.
+func (s *Server) unsubscribe(sess *session, filters []string, force bool) error {
+	unlock := s.saving.lock(sess.id)
+	defer unlock()
+	var existing []string
+	for _, filter := range filters {
+		if s.subs.has(sess, filter) {
+			existing = append(existing, filter)
+		}
+	}
+	if len(existing) == 0 {
+		return nil
+	}
+	var err error
+	if sess.journal != nil {
+		err = s.store(func(ctx context.Context) error {
+			return s.services.Sessions.ChangeSubscriptions(ctx, sess.id, nil, existing)
+		})
+		if err != nil && !force {
+			return err
+		}
+	}
+	for _, filter := range existing {
+		s.removeSubscription(sess, filter)
+	}
+	return err
+}
+
+func (s *Server) removeSubscription(sess *session, filter string) {
+	if s.subs.remove(sess, filter) && s.cluster != nil {
+		s.cluster.BroadcastUnsubscription(sess.id, filter)
 	}
 }
 
@@ -112,7 +157,7 @@ func (s *Server) sendRetained(c *Client, filter string, qos byte) {
 	}
 	for _, m := range s.retained.match(filter) {
 		m.QoS = min(m.QoS, qos)
-		c.deliverRetained(m)
+		c.session.deliverRetained(c, m)
 	}
 }
 

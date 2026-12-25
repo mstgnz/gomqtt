@@ -67,10 +67,12 @@ type Config struct {
 	Retention time.Duration // age of history messages, 0 keeps them forever
 	BatchSize int           // history messages per insert
 
-	Limits Limits
+	Limits   Limits
+	Sessions Sessions
 }
 
 func (c *Config) setDefaults() {
+	c.Sessions.setDefaults()
 	setDefault(&c.MaxConnections, defaultMaxConnections)
 	setDefault(&c.MaxPacketSize, defaultMaxPacketSize)
 	setDefault(&c.MaxQueue, defaultMaxQueue)
@@ -82,7 +84,7 @@ func (c *Config) setDefaults() {
 	}
 }
 
-func setDefault[T int | time.Duration](value *T, fallback T) {
+func setDefault[T int | int64 | time.Duration](value *T, fallback T) {
 	if *value <= 0 {
 		*value = fallback
 	}
@@ -99,14 +101,20 @@ type Server struct {
 	history  *history
 	subs     *subscriptions
 	retained *retainedMessages
-	saving   stripes // orders the store calls of one client ID
+	saving   stripes // by client ID: orders the changes of a session and its subscriptions
+	journal  *journal
+	stopped  chan struct{} // closed by Stop
 
-	mu        sync.Mutex // protects the fields below
-	closing   bool
-	listeners []net.Listener
-	conns     map[*countedConn]struct{} // open network connections, logged in or not
-	clients   map[string]*Client
-	wg        sync.WaitGroup // one per listener and per call of serve
+	sessionMemory *memoryUse
+
+	mu         sync.Mutex // protects the fields below
+	closing    bool
+	listeners  []net.Listener
+	conns      map[*countedConn]struct{} // open network connections, logged in or not
+	clients    map[string]*Client        // the owner of each client ID
+	sessions   map[string]*session       // of connected clients, and persistent ones
+	persistent int                       // number of persistent sessions
+	wg         sync.WaitGroup            // one per listener, per call of serve and for the expiry
 }
 
 // NewServer creates the broker. It accepts nobody unless it can check logins or the
@@ -131,6 +139,13 @@ func NewServer(config Config, services Services) (*Server, error) {
 		saving:   stripes{seed: maphash.MakeSeed()},
 		conns:    make(map[*countedConn]struct{}),
 		clients:  make(map[string]*Client),
+		sessions: make(map[string]*session),
+		stopped:  make(chan struct{}),
+
+		sessionMemory: newMemoryUse(config.Sessions.MaxMemory),
+	}
+	if services.Sessions != nil {
+		s.journal = newJournal(services.Sessions)
 	}
 	s.upgrader = websocket.Upgrader{Subprotocols: []string{"mqtt"}, HandshakeTimeout: config.ConnectTimeout}
 	if len(config.AllowedOrigins) > 0 {
@@ -185,6 +200,12 @@ func (s *Server) Start() error {
 	}
 	if s.services.Messages != nil {
 		s.history = startHistory(s.services.Messages, s.config.BatchSize)
+	}
+	if s.journal != nil {
+		s.journal.start.Do(func() { go s.journal.run() })
+	}
+	if s.config.Sessions.Expiry > 0 {
+		s.wg.Go(s.runExpiry)
 	}
 	for i, listener := range listeners {
 		if listener == nil {
@@ -346,8 +367,8 @@ func (s *Server) serve(conn net.Conn, ip string) {
 	s.handleConnection(conn, ip)
 }
 
-// Stop closes the listeners and all connections and writes the rest of the history. It returns
-// when that is done or when ctx ends.
+// Stop closes the listeners and all connections and writes the rest of the history and of the
+// sessions. It returns when that is done or when ctx ends.
 func (s *Server) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	if s.closing {
@@ -355,6 +376,7 @@ func (s *Server) Stop(ctx context.Context) error {
 		return nil
 	}
 	s.closing = true
+	close(s.stopped)
 	for _, l := range s.listeners {
 		_ = l.Close()
 	}
@@ -367,6 +389,7 @@ func (s *Server) Stop(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() {
 		s.wg.Wait()
+		s.journal.stop()
 		if s.history != nil {
 			s.history.stop()
 		}
@@ -414,7 +437,7 @@ func (s *Server) ListClients() []ConnectedClient {
 	for i, c := range clients {
 		list[i] = ConnectedClient{
 			ID: c.id, Username: c.user, ConnectedAt: c.connectedAt, LastSeen: time.Unix(0, c.lastSeen.Load()).UTC(),
-			Subscriptions: s.subs.countOf(c), ProtocolVersion: protocolLevel, IsConnected: true,
+			Subscriptions: s.subs.countOf(s.sessionOf(c.id)), ProtocolVersion: protocolLevel, IsConnected: true,
 		}
 	}
 	return list
@@ -427,36 +450,12 @@ func (s *Server) ClientCount() int {
 	return len(s.clients)
 }
 
-// SubscriptionCount returns the number of subscriptions of all clients.
+// SubscriptionCount returns the number of subscriptions of all sessions, also of clients that are
+// away.
 func (s *Server) SubscriptionCount() int { return s.subs.count() }
 
 // RetainedMessageCount returns the number of retained messages.
 func (s *Server) RetainedMessageCount() int { return s.retained.count() }
-
-// RecheckUser ends the subscriptions that the user is no longer allowed to have. An empty name
-// checks every client.
-func (s *Server) RecheckUser(user string) {
-	for _, c := range s.snapshot() {
-		if user != "" && c.user != user {
-			continue
-		}
-		for _, filter := range s.subs.filtersOf(c) {
-			if s.authorizeSubscribe(c, filter) != nil {
-				slog.Info("subscription ended, permission was removed", "client", c.id, "filter", filter)
-				s.unsubscribe(c, filter)
-			}
-		}
-	}
-}
-
-// DisconnectUser closes every connection of the user.
-func (s *Server) DisconnectUser(user string) {
-	for _, c := range s.snapshot() {
-		if c.user == user {
-			c.close("user was disconnected by the broker")
-		}
-	}
-}
 
 // LoadTLSConfig reads a certificate. With clientCAFile every client needs a certificate that
 // this CA signed.

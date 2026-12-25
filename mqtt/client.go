@@ -11,8 +11,8 @@ import (
 	"github.com/mstgnz/gomqtt/rate"
 )
 
-// Client is one connected client. The reader goroutine handles its packets, the writer
-// goroutine is the only one that writes to the network.
+// Client is one connection. The reader goroutine handles its packets, the writer goroutine is the
+// only one that writes to the network. What can outlive the connection is in session.
 type Client struct {
 	id           string
 	user         string // empty for an anonymous client
@@ -23,6 +23,7 @@ type Client struct {
 	will         *Message
 	connectedAt  time.Time
 	lastSeen     atomic.Int64 // Unix nanoseconds
+	session      *session     // set by the login, used by the reader only
 
 	publishLimit   *rate.Limiter // nil means no limit
 	subscribeLimit *rate.Limiter
@@ -32,17 +33,10 @@ type Client struct {
 	out          chan []byte
 	publishes    chan []byte
 	done         chan struct{}
+	gone         chan struct{} // closed when the client ID is free for the next connection
 	closeOnce    sync.Once
 	writeTimeout time.Duration
 	maxQueue     int
-
-	incoming map[uint16]Message // QoS 2 messages before PUBREL, used by the reader only
-
-	mu       sync.Mutex      // protects the fields below
-	inflight map[uint16]byte // QoS of the messages that the client has not acknowledged
-	queue    []Message       // waits for a free place in inflight, in the order of arrival
-	live     int             // messages in queue that are not retained ones; only these are limited
-	nextID   uint16
 }
 
 func newClient(conn net.Conn, config Config) *Client {
@@ -52,10 +46,9 @@ func newClient(conn net.Conn, config Config) *Client {
 		out:          make(chan []byte, config.MaxQueue),
 		publishes:    make(chan []byte, maxInflight),
 		done:         make(chan struct{}),
+		gone:         make(chan struct{}),
 		writeTimeout: config.WriteTimeout,
 		maxQueue:     config.MaxQueue,
-		incoming:     make(map[uint16]Message),
-		inflight:     make(map[uint16]byte),
 	}
 	c.publishLimit, c.subscribeLimit = config.Limits.perClient()
 	c.lastSeen.Store(c.connectedAt.UnixNano())
@@ -116,18 +109,13 @@ func (c *Client) replyPacket(p *Packet) {
 	c.reply(encoded)
 }
 
-func encodePublish(m Message, id uint16) ([]byte, error) {
-	return NewPublishPacket(m.Topic, m.Payload, m.QoS, id, false, m.Retain).Encode()
+func encodePublish(m Message, id uint16, dup bool) ([]byte, error) {
+	return NewPublishPacket(m.Topic, m.Payload, m.QoS, id, dup, m.Retain).Encode()
 }
 
-// deliver sends a message of another client without waiting. A full queue drops QoS 0 and
-// closes a client that is too slow for QoS 1 and 2.
-func (c *Client) deliver(m Message) {
-	if m.QoS > QoS0 {
-		c.enqueue(m)
-		return
-	}
-	packet, err := encodePublish(m, 0)
+// offer sends a message with QoS 0, or drops it when the client is slow.
+func (c *Client) offer(m Message) {
+	packet, err := encodePublish(m, 0, false)
 	if err != nil {
 		slog.Error("mqtt encode", "topic", m.Topic, "error", err)
 		return
@@ -139,78 +127,14 @@ func (c *Client) deliver(m Message) {
 	}
 }
 
-// deliverRetained sends a retained message after a subscribe. The reader of c calls it, so it
-// may wait, and the number of retained messages does not count as a slow client.
-func (c *Client) deliverRetained(m Message) {
-	if m.QoS > QoS0 {
-		c.enqueue(m)
-		return
-	}
-	packet, err := encodePublish(m, 0)
-	if err != nil {
-		slog.Error("mqtt encode", "topic", m.Topic, "error", err)
-		return
-	}
-	c.reply(packet)
-}
-
-// enqueue sees from m.Retain whether the message answers a subscribe: publish clears the flag.
-func (c *Client) enqueue(m Message) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(c.queue) == 0 && len(c.inflight) < maxInflight {
-		c.send(m)
-		return
-	}
-	if !m.Retain {
-		if c.live >= c.maxQueue {
-			slog.Warn("client is too slow, connection closed", "client", c.id)
-			c.close("queue full")
-			return
-		}
-		c.live++
-	}
-	c.queue = append(c.queue, m)
-}
-
-// send needs c.mu. It gives the message a free ID and hands it to the writer.
-func (c *Client) send(m Message) {
-	for {
-		c.nextID++
-		if _, used := c.inflight[c.nextID]; c.nextID != 0 && !used {
-			break
-		}
-	}
-	packet, err := encodePublish(m, c.nextID)
-	if err != nil {
-		slog.Error("mqtt encode", "topic", m.Topic, "error", err)
-		return
-	}
-	c.inflight[c.nextID] = m.QoS
+// sendPublish hands a message with QoS 1 or 2 to the writer. The session never has more of them on
+// the way than publishes has places.
+func (c *Client) sendPublish(packet []byte) {
 	select {
 	case c.publishes <- packet:
 	default: // only a client that acknowledges messages before it gets them comes here
 		slog.Warn("acknowledgement without a message, connection closed", "client", c.id)
 		c.close("early acknowledgement")
-	}
-}
-
-// acknowledged handles PUBACK (qos 1) and PUBCOMP (qos 2).
-func (c *Client) acknowledged(id uint16, qos byte) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if sent, ok := c.inflight[id]; !ok || sent != qos {
-		return
-	}
-	delete(c.inflight, id)
-	for len(c.queue) > 0 && len(c.inflight) < maxInflight {
-		next := c.queue[0]
-		c.queue[0] = Message{} // free the payload
-		c.queue = c.queue[1:]
-		if !next.Retain {
-			c.live--
-		}
-		c.send(next)
 	}
 }
 

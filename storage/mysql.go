@@ -14,6 +14,9 @@ import (
 const (
 	mysqlDuplicateEntry = 1062
 	mysqlNoParentRow    = 1452
+	mysqlPacketTooLarge = 1153
+	mysqlWrongValue     = 1366
+	mysqlCheckViolated  = 3819
 	mysqlMigrationLock  = "gomqtt_migrate"
 )
 
@@ -59,6 +62,18 @@ var mysqlDialect = dialect{
 			}
 		}
 		return noConstraint
+	},
+	refused: func(err error) bool {
+		var myErr *mysql.MySQLError
+		if !errors.As(err, &myErr) {
+			return errors.Is(err, mysql.ErrPktTooLarge)
+		}
+		switch myErr.Number {
+		case mysqlPacketTooLarge, mysqlWrongValue, mysqlCheckViolated: // their SQL state is too general
+			return true
+		}
+		class := string(myErr.SQLState[:2])
+		return class == "22" || class == "23" // data exception, constraint
 	},
 	lock: func(ctx context.Context, conn *sql.Conn) error {
 		var got sql.NullInt64

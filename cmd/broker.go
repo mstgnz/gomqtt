@@ -87,6 +87,9 @@ func (b *broker) start(ctx context.Context, cfg *config.Config) error {
 		}
 		services.Authenticator, services.Authorizer = authenticator{users}, users
 		services.Messages, services.Clients = mqttStore{store}, mqttStore{store}
+		if !cfg.Cluster.Enabled { // the nodes share the database, but a session belongs to one node
+			services.Sessions = mqttStore{store}
+		}
 	}
 	if cfg.Plugins.Webhook.Enabled {
 		registry := plugin.NewPluginRegistry()
@@ -111,7 +114,7 @@ func (b *broker) start(ctx context.Context, cfg *config.Config) error {
 		}
 		users.OnChange(func(username string) {
 			if _, err := users.User(username); username != "" && errors.Is(err, auth.ErrUserNotFound) {
-				b.mqtt.DisconnectUser(username)
+				b.mqtt.RemoveUser(username)
 				return
 			}
 			b.mqtt.RecheckUser(username)
@@ -196,6 +199,10 @@ func mqttConfig(cfg *config.Config) (mqtt.Config, error) {
 		RetainAvailable: m.RetainAvailable,
 		Retention:       time.Duration(cfg.Storage.MessageRetention) * time.Hour,
 		BatchSize:       cfg.Storage.BatchSize,
+		Sessions: mqtt.Sessions{
+			Expiry: time.Duration(m.Sessions.Expiry) * time.Hour, MaxSessions: m.Sessions.MaxSessions,
+			MaxMessages: m.Sessions.MaxMessages, MaxMemory: int64(m.Sessions.MaxMemoryMB) << 20,
+		},
 	}
 	if limits := m.RateLimiting; limits.Enabled {
 		settings.Limits = mqtt.Limits{Connect: limits.ConnectLimit, Publish: limits.PublishLimit, Subscribe: limits.SubscribeLimit, Burst: limits.BurstMultiplier}
@@ -226,10 +233,17 @@ func mqttConfig(cfg *config.Config) (mqtt.Config, error) {
 	return settings, nil
 }
 
-// restore loads the retained messages and starts the cleanup of the history.
+// restore loads the sessions and the retained messages and starts the cleanup of the history.
 func (b *broker) restore(ctx context.Context, cfg *config.Config, store *storage.Store) error {
-	if !cfg.Cluster.Enabled { // in a cluster, other nodes have clients in the same table
+	if !cfg.Cluster.Enabled { // in a cluster, other nodes have clients in the same tables
 		if err := store.DisconnectAllClients(ctx); err != nil {
+			return err
+		}
+		sessions, err := mqttStore{store}.sessions(ctx)
+		if err != nil {
+			return err
+		}
+		if err := b.mqtt.RestoreSessions(sessions); err != nil {
 			return err
 		}
 	}
@@ -238,7 +252,7 @@ func (b *broker) restore(ctx context.Context, cfg *config.Config, store *storage
 		return err
 	}
 	for _, m := range retained {
-		b.mqtt.ApplyRetained(m.Topic, m.Payload, m.QoS)
+		b.mqtt.ApplyRetained(fromStorage(m))
 	}
 	b.background(func(ctx context.Context) {
 		cleanHistory(ctx, store, time.Duration(cfg.Storage.CleanupInterval)*time.Hour)
@@ -274,7 +288,7 @@ func (b *broker) startCluster(settings config.Cluster) error {
 	node := cluster.NewCluster(settings.NodeID, settings.NodeHost, settings.NodePort, settings.GossipPort,
 		settings.SeedNodes, time.Duration(settings.SyncInterval)*time.Second)
 	node.RegisterCallbacks(nil, nil, func(topic string, payload []byte, qos byte, _ bool) {
-		b.mqtt.ApplyRetained(topic, payload, qos)
+		b.mqtt.ApplyRetained(mqtt.Message{Topic: topic, Payload: payload, QoS: qos})
 	})
 	if err := node.Start(); err != nil {
 		return fmt.Errorf("cluster: %w", err)

@@ -1,0 +1,6 @@
+Run by hand to go back to the version before persistent sessions. The broker never runs this file.
+It deletes every stored session with its subscriptions and waiting messages. MySQL cannot roll a
+DROP back.
+
+DROP TABLE gomqtt_session_messages, gomqtt_session_subscriptions, gomqtt_sessions;
+DELETE FROM gomqtt_schema_migrations WHERE version = '20261225_01_sessions';

@@ -5,7 +5,7 @@
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
 > **Experimental: do not use this in production.** The broker is being stabilised for version 2.
-> Persistent sessions are missing, and settings and APIs can still change.
+> Settings and APIs can still change.
 
 GoMQTT is a single-node MQTT 3.1.1 broker in Go with logins, topic rights, PostgreSQL or MySQL
 storage, a REST API and an admin panel.
@@ -15,6 +15,8 @@ storage, a REST API and an admin panel.
 **MQTT 3.1.1**
 
 - QoS 0, 1 and 2, retained messages, last will, keep alive
+- Persistent sessions: a client without a clean session keeps its subscriptions and gets the QoS 1
+  and 2 messages that it missed, also after a restart of the broker when storage is on
 - Wildcard filters and shared subscriptions (`$share/group/filter`)
 - TCP, TLS with optional client certificates, WebSocket and WebSocket over TLS
 - Limits for connections, packet size, the queue of a slow client, and requests per second
@@ -28,7 +30,7 @@ storage, a REST API and an admin panel.
 
 **Operation**
 
-- Retained messages and a message history in PostgreSQL or MySQL
+- Sessions, retained messages and a message history in PostgreSQL or MySQL
 - REST API with documentation at its root address
 - Admin panel, read-only: clients, messages, audit log and settings
 - Webhooks for published messages, off by default
@@ -37,7 +39,6 @@ storage, a REST API and an admin panel.
 
 | Part | State |
 | --- | --- |
-| Persistent sessions (clean session off, offline messages) | next step. The session ends with the connection |
 | MQTT 5 | planned. Such clients are refused with return code 1 |
 | Cluster | experimental. A message does not reach subscribers on another node. Run one node |
 | Prometheus broker counters | the endpoint works, most `gomqtt_*` values stay at 0 |

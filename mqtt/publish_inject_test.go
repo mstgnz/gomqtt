@@ -12,7 +12,7 @@ import (
 	"github.com/mstgnz/gomqtt/plugin"
 )
 
-// fakeAuth knows the user "ann" and a set of topics per user.
+// fakeAuth knows the users "ann" and "mallory" and a set of topics per user.
 type fakeAuth struct {
 	mu      sync.Mutex
 	allowed map[string]bool // "user topic"
@@ -32,7 +32,7 @@ func (f *fakeAuth) Authenticate(_ context.Context, username, password string) (s
 	if f.broken != nil {
 		return "", f.broken
 	}
-	if username != "ann" || password != "secret" {
+	if (username != "ann" && username != "mallory") || password != "secret" {
 		return "", ErrBadCredentials
 	}
 	return username, nil
@@ -162,7 +162,7 @@ func TestTopicPermissions(t *testing.T) {
 	if s.SubscriptionCount() != 0 {
 		t.Error("subscription without a permission")
 	}
-	s.DisconnectUser("ann")
+	s.RemoveUser("ann")
 	c.expectClosed()
 	eventually(t, "client removed", func() bool { return s.ClientCount() == 0 })
 	if s.RetainedMessageCount() != 0 {

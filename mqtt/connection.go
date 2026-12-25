@@ -75,13 +75,18 @@ func (s *Server) login(conn net.Conn, reader io.Reader, ip string) (*Client, err
 		return nil, err
 	}
 
-	if !s.register(c) {
+	present, err := s.register(ctx, c, packet.CleanSession)
+	if err != nil {
 		_ = s.trigger(plugin.EventClientDisconnect, c, nil)
-		_ = s.sendConnAck(conn, ConnRefusedServerUnavailable)
-		return nil, errors.New("the server is stopping")
+		code := byte(ConnRefusedServerUnavailable)
+		if r, ok := errors.AsType[refusal](err); ok {
+			code = r.code
+		}
+		_ = s.sendConnAck(conn, code)
+		return nil, err
 	}
 	// The writer does not run yet, so CONNACK is the first packet the client gets.
-	if err := errors.Join(s.sendConnAck(conn, ConnAccepted), conn.SetDeadline(time.Time{})); err != nil {
+	if err := errors.Join(s.sendPacket(conn, NewConnAckPacket(present, ConnAccepted)), conn.SetDeadline(time.Time{})); err != nil {
 		c.close("CONNACK not sent")
 		s.logout(c, true)
 		return nil, err
@@ -134,7 +139,12 @@ func (s *Server) checkConnect(ctx context.Context, c *Client, p *Packet) (byte, 
 }
 
 func (s *Server) sendConnAck(conn net.Conn, code byte) error {
-	packet, err := NewConnAckPacket(false, code).Encode()
+	return s.sendPacket(conn, NewConnAckPacket(false, code)) // MQTT-3.2.2-4
+}
+
+// sendPacket writes directly. Only the login may use it, before the writer runs.
+func (s *Server) sendPacket(conn net.Conn, p *Packet) error {
+	packet, err := p.Encode()
 	if err != nil {
 		return err
 	}
@@ -145,43 +155,12 @@ func (s *Server) sendConnAck(conn net.Conn, code byte) error {
 	return err
 }
 
-// register makes c the current connection of its client ID and closes an older one
-// (MQTT-3.1.4-2). It returns false when the server is stopping.
-func (s *Server) register(c *Client) bool {
-	unlock := s.saving.lock(c.id)
-	defer unlock()
-	s.mu.Lock()
-	if s.closing {
-		s.mu.Unlock()
-		return false
-	}
-	old := s.clients[c.id]
-	s.clients[c.id] = c
-	s.mu.Unlock()
-	if old != nil {
-		old.close("another connection took over the client ID")
-	}
-	s.saveClient(c, true)
-	return true
-}
-
-// logout removes everything that belongs to the connection and sends the will.
+// logout ends the connection, and the session when it does not outlive it, and sends the will.
 func (s *Server) logout(c *Client, graceful bool) {
-	for _, filter := range s.subs.filtersOf(c) {
-		s.unsubscribe(c, filter)
-	}
 	func() {
-		unlock := s.saving.lock(c.id)
-		defer unlock()
-		s.mu.Lock()
-		current := s.clients[c.id] == c
-		if current {
-			delete(s.clients, c.id)
-		}
-		s.mu.Unlock()
-		if current { // otherwise the newer connection has saved its state already
-			s.saveClient(c, false)
-		}
+		defer s.release(c) // also after a panic, or the client ID would stay blocked
+		s.closeSession(c)
+		s.saveClient(c, false)
 	}()
 	if c.will != nil && !graceful && !s.stopping() {
 		will := *c.will
@@ -232,22 +211,24 @@ func (s *Server) handlePacket(c *Client, p *Packet) error {
 	case PUBLISH:
 		return s.handlePublish(c, p)
 	case PUBREL:
-		if m, ok := c.incoming[p.MessageID]; ok {
-			delete(c.incoming, p.MessageID)
+		if m, ok := c.session.takeIncoming(p.MessageID); ok {
 			s.acceptPublish(c, m)
 		}
 		c.replyPacket(NewPubCompPacket(p.MessageID))
 	case PUBACK:
-		c.acknowledged(p.MessageID, QoS1)
+		c.session.acknowledged(p.MessageID, QoS1)
 	case PUBREC:
+		c.session.received(p.MessageID)
 		c.replyPacket(NewPubRelPacket(p.MessageID))
 	case PUBCOMP:
-		c.acknowledged(p.MessageID, QoS2)
+		c.session.acknowledged(p.MessageID, QoS2)
 	case SUBSCRIBE:
 		s.handleSubscribe(c, p)
 	case UNSUBSCRIBE:
+		if err := s.unsubscribe(c.session, p.Topics, false); err != nil {
+			return fmt.Errorf("unsubscribe not stored: %w", err) // there is no error answer
+		}
 		for _, filter := range p.Topics {
-			s.unsubscribe(c, filter)
 			_ = s.trigger(plugin.EventUnsubscribe, c, &Message{Topic: filter})
 		}
 		c.replyPacket(NewUnsubAckPacket(p.MessageID))
@@ -280,11 +261,8 @@ func (s *Server) handlePublish(c *Client, p *Packet) error {
 		c.replyPacket(NewPubAckPacket(p.MessageID))
 	case QoS2:
 		// The message counts once, at PUBREL. A repeated PUBLISH only gets another PUBREC.
-		if _, repeated := c.incoming[p.MessageID]; !repeated {
-			if len(c.incoming) >= maxInflight {
-				return errors.New("too many QoS 2 messages without PUBREL")
-			}
-			c.incoming[p.MessageID] = m
+		if err := c.session.keepIncoming(p.MessageID, m); err != nil {
+			return err
 		}
 		c.replyPacket(NewPubRecPacket(p.MessageID))
 	}
@@ -305,14 +283,50 @@ func (s *Server) acceptPublish(c *Client, m Message) {
 
 func (s *Server) handleSubscribe(c *Client, p *Packet) {
 	codes := make([]byte, len(p.Topics))
+	refuse := func(i int, err error) {
+		slog.Warn("subscription refused", "client", c.id, "user", c.user, "filter", p.Topics[i], "error", err)
+		codes[i] = subscribeFailure
+	}
+	accepted := make(map[string]byte) // the last QoS of a filter counts
+	added := 0
 	for i, filter := range p.Topics {
 		codes[i] = p.QoSs[i]
 		if !c.wait(c.subscribeLimit) {
 			return
 		}
-		if err := s.subscribe(c, filter, p.QoSs[i]); err != nil {
-			slog.Warn("subscription refused", "client", c.id, "user", c.user, "filter", filter, "error", err)
-			codes[i] = subscribeFailure
+		if err := s.mayAdd(c, filter, p.QoSs[i]); err != nil {
+			refuse(i, err)
+			continue
+		}
+		if _, again := accepted[filter]; !again && !s.subs.has(c.session, filter) {
+			if s.subs.countOf(c.session)+added >= maxSubscriptions {
+				refuse(i, errors.New("too many subscriptions"))
+				continue
+			}
+			added++
+		}
+		accepted[filter] = p.QoSs[i]
+	}
+	subs := make([]Subscription, 0, len(accepted))
+	for _, filter := range p.Topics {
+		if qos, ok := accepted[filter]; ok {
+			subs = append(subs, Subscription{Filter: filter, QoS: qos})
+			delete(accepted, filter)
+		}
+	}
+	err := s.subscribe(c.session, subs)
+	for i, filter := range p.Topics {
+		if codes[i] == subscribeFailure {
+			continue
+		}
+		if err != nil {
+			refuse(i, err)
+		} else if denied := s.authorizeSubscribe(c.session, filter); denied != nil {
+			// RecheckUser may have run between the check and the new subscription.
+			if err := s.unsubscribe(c.session, []string{filter}, true); err != nil {
+				slog.Error("ended subscription is still in the store", "client", c.id, "error", err)
+			}
+			refuse(i, denied)
 		}
 	}
 	c.replyPacket(NewSubAckPacket(p.MessageID, codes))
@@ -330,11 +344,11 @@ func (s *Server) authorizePublish(c *Client, name string) error {
 	return s.services.Authorizer.AuthorizePublish(c.user, c.id, name)
 }
 
-func (s *Server) authorizeSubscribe(c *Client, filter string) error {
+func (s *Server) authorizeSubscribe(sess *session, filter string) error {
 	if s.services.Authorizer == nil {
 		return nil
 	}
-	return s.services.Authorizer.AuthorizeSubscribe(c.user, c.id, filter)
+	return s.services.Authorizer.AuthorizeSubscribe(sess.user, sess.id, filter)
 }
 
 // trigger tells the plugins about an event. c is nil for a message from the API.

@@ -7,6 +7,12 @@
     "allow_anonymous": false,
     "max_queue_size": 100,
     "retain_available": true,
+    "sessions": {
+      "expiry": 168,
+      "max_sessions": 10000,
+      "max_messages": 1000,
+      "max_memory_mb": 256
+    },
     "rate_limiting": {
       "enabled": true,
       "connect_limit": 5,

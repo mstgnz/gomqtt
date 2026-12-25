@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -67,6 +68,11 @@ var postgresDialect = dialect{
 			}
 		}
 		return noConstraint
+	},
+	refused: func(err error) bool {
+		var pgErr *pgconn.PgError
+		// Classes 22 (data exception), 23 (constraint) and 54 (program limit).
+		return errors.As(err, &pgErr) && len(pgErr.Code) == 5 && slices.Contains([]string{"22", "23", "54"}, pgErr.Code[:2])
 	},
 	lock: func(ctx context.Context, conn *sql.Conn) error {
 		ctx, cancel := context.WithTimeout(ctx, migrationLockSeconds*time.Second)

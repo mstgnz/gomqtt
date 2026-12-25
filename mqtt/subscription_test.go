@@ -4,7 +4,7 @@ import "testing"
 
 func TestSubscriptions(t *testing.T) {
 	s := newSubscriptions()
-	a, b := &Client{id: "a"}, &Client{id: "b"}
+	a, b := &session{id: "a"}, &session{id: "b"}
 	s.add(a, "x/y", QoS0)
 	s.add(a, "x/+", QoS2)
 	s.add(a, "#", QoS1)
@@ -23,14 +23,14 @@ func TestSubscriptions(t *testing.T) {
 		t.Errorf("countOf(a) = %d, count = %d", s.countOf(a), s.count())
 	}
 
-	for _, c := range []*Client{a, b} {
-		for _, filter := range s.filtersOf(c) {
-			if !s.remove(c, filter) || s.remove(c, filter) {
+	for _, sess := range []*session{a, b} {
+		for _, filter := range s.filtersOf(sess) {
+			if !s.has(sess, filter) || !s.remove(sess, filter) || s.remove(sess, filter) || s.has(sess, filter) {
 				t.Errorf("remove %q must work exactly once", filter)
 			}
 		}
 	}
-	if len(s.exact)+len(s.patterns)+len(s.byClient) != 0 {
-		t.Errorf("entries stay after the last remove: %v %v %v", s.exact, s.patterns, s.byClient)
+	if len(s.exact)+len(s.patterns)+len(s.bySession) != 0 {
+		t.Errorf("entries stay after the last remove: %v %v %v", s.exact, s.patterns, s.bySession)
 	}
 }
