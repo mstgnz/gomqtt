@@ -37,9 +37,10 @@ A limit of 0 is off. Durations are in seconds, and 0 means the default.
 
 - The limits count connections after a correct login. `mqtt.rate_limiting.connect_limit` slows down
   wrong passwords, see the [configuration](../../configuration.md#mqtt).
-- A refused connection gets return code 5, a refused topic filter `0x80`.
-- An MQTT message over the limit is acknowledged and dropped, because MQTT 3.1.1 has no answer for it.
-  That is why the publish limits are off by default. The REST API answers 403.
+- A refused connection gets return code 5, a refused topic filter `0x80`. With MQTT 5 both get `0x87`.
+- A message over the limit is dropped. An MQTT 5 client gets `0x87` for it with QoS 1 and 2, but an
+  MQTT 3.1.1 client gets a normal acknowledgement, because there is no error answer. That is why the
+  publish limits are off by default. The REST API answers 403.
 - A banned client stays connected, and its messages are dropped. This client ID cannot connect again
   before the ban is over, but the same user can connect with another client ID. Against a user who
   does that, use the limits per address or delete the user.

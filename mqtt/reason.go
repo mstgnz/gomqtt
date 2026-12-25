@@ -123,6 +123,12 @@ type reasonError struct {
 func (e *reasonError) Error() string { return e.err.Error() }
 func (e *reasonError) Unwrap() error { return e.err }
 
+// connectErrorV5 marks a wrong CONNECT of MQTT 5. That client gets an answer, others do not.
+type connectErrorV5 struct{ err error }
+
+func (e *connectErrorV5) Error() string { return e.err.Error() }
+func (e *connectErrorV5) Unwrap() error { return e.err }
+
 // protocolError reports a packet that can be read but breaks a rule.
 func protocolError(reason string) error {
 	return &reasonError{ReasonProtocolError, fmt.Errorf("%w: %s", ErrInvalidPacket, reason)}

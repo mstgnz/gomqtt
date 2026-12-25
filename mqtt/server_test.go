@@ -83,13 +83,13 @@ func encode(t testing.TB, p *Packet) []byte {
 
 func TestConnectCodes(t *testing.T) {
 	s := startServer(t, Config{MaxPacketSize: 1000}, Services{})
-	v5 := NewConnectPacket("c", "", nil, true)
-	v5.ProtocolVersion = 5
+	v6 := NewConnectPacket("c", "", nil, true)
+	v6.ProtocolVersion = 6
 	for name, test := range map[string]struct {
 		packet *Packet
 		code   byte
 	}{
-		"MQTT 5":                           {v5, ConnRefusedUnacceptableProtocol},
+		"an unknown version":               {v6, ConnRefusedUnacceptableProtocol},
 		"empty ID without a clean session": {NewConnectPacket("", "", nil, false), ConnRefusedIdentifierRejected},
 		"long ID":                          {NewConnectPacket(strings.Repeat("x", 256), "", nil, true), ConnRefusedIdentifierRejected},
 		"empty ID":                         {NewConnectPacket("", "", nil, true), ConnAccepted},
@@ -177,7 +177,7 @@ func TestConnectionLimitsOnEveryListener(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = conn.Close() })
-		return &testClient{t, conn}
+		return &testClient{t: t, Conn: conn}
 	}
 	open := func(s *Server, want int) func() bool {
 		return func() bool {
@@ -257,7 +257,7 @@ func TestWebSocketClientsBehindAProxy(t *testing.T) {
 		if ws == nil {
 			t.Fatalf("visitor %s got status %d", visitor, status)
 		}
-		c := &testClient{t, &webSocketConn{Conn: ws}}
+		c := &testClient{t: t, Conn: &webSocketConn{Conn: ws}}
 		c.login(NewConnectPacket(visitor, "", nil, true), ConnAccepted)
 		if ip := <-events; ip != visitor {
 			t.Errorf("the plugins see %s, want %s", ip, visitor)
@@ -416,7 +416,7 @@ func TestTLS(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.Close() }()
-	(&testClient{t, conn}).login(NewConnectPacket("c", "", nil, true), ConnAccepted)
+	(&testClient{t: t, Conn: conn}).login(NewConnectPacket("c", "", nil, true), ConnAccepted)
 
 	conn, err = tls.Dial("tcp", addr, &tls.Config{RootCAs: pool})
 	if err != nil {
@@ -456,7 +456,7 @@ func TestWebSocket(t *testing.T) {
 		if ws.Subprotocol() != "mqtt" {
 			t.Errorf("subprotocol %q, headers %v", ws.Subprotocol(), response.Header)
 		}
-		c := &testClient{t, &webSocketConn{Conn: ws}}
+		c := &testClient{t: t, Conn: &webSocketConn{Conn: ws}}
 		packet := encode(t, NewConnectPacket("ws"+origin, "", nil, true))
 		c.sendRaw(packet[:3]...) // one packet in two messages
 		c.sendRaw(packet[3:]...)

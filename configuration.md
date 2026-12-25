@@ -44,7 +44,7 @@ Secrets belong here and not in the JSON file.
 | `max_message_size` | `16384` | bytes of a packet after its fixed header |
 | `allow_anonymous` | `false` | accept clients without a username, see below |
 | `max_queue_size` | `100` | messages that wait for one slow client. When it is full, QoS 0 is dropped and QoS 1 and 2 close the connection |
-| `retain_available` | `true` | store retained messages |
+| `retain_available` | `true` | store retained messages. When it is off, an MQTT 5 client that sends one is disconnected, and a login with a retained will is refused with `0x9A` |
 | `rate_limiting.enabled` | `true` | |
 | `rate_limiting.connect_limit` | `5` | new connections per second and IP address, 0 = no limit |
 | `rate_limiting.publish_limit` | `100` | messages per second and client |
@@ -53,14 +53,15 @@ Secrets belong here and not in the JSON file.
 
 ### mqtt.sessions
 
-A client that connects with clean session off has a persistent session. The broker keeps its
+An MQTT 3.1.1 client that connects with clean session off has a persistent session, and so has an
+MQTT 5 client with a session expiry above 0. The broker keeps its
 subscriptions and its unfinished messages while it is away, and collects new QoS 1 and 2 messages
 for it. QoS 0 messages are not kept for a client that is away.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `expiry` | `168` | hours after the disconnect until a session ends, 0 = never |
-| `max_sessions` | `10000` | persistent sessions. A client that needs one more is refused with return code 3 |
+| `expiry` | `168` | hours after the disconnect until a session ends, 0 = never. An MQTT 5 client can ask for less. If it asks for more, it gets this value and the login answer says so |
+| `max_sessions` | `10000` | persistent sessions. A client that needs one more is refused with return code 3, or `0x88` with MQTT 5 |
 | `max_messages` | `1000` | waiting messages per session. A new one replaces the oldest |
 | `max_memory_mb` | `256` | memory for the unfinished QoS 1 and 2 messages of all sessions. One user can fill a quarter of it |
 
@@ -73,9 +74,12 @@ and `max_message_size` limit it.
 
 A QoS 2 message from a client goes to the subscribers at once. The broker keeps 256 bytes for it
 until the client finishes it. When the memory is full, a client with more than 100 unfinished QoS 2
-messages is disconnected.
+messages is disconnected. An MQTT 5 client can never have more than 100 of them on one connection.
 
-A client can have at most 1000 subscriptions. More get the return code `0x80`.
+The will of an MQTT 5 client can have a delay. It waits in the session and counts in its memory. It
+goes out when the delay is over or the session ends, and not at all when the client is back before.
+
+A client can have at most 1000 subscriptions. More get the return code `0x80`, or `0x97` with MQTT 5.
 
 With storage on, sessions survive a restart. A normal stop writes everything. The broker writes
 messages about once per second, so after a crash or a kill the messages of the last second can be
@@ -83,7 +87,7 @@ missing or arrive twice, also with QoS 2. With storage off or in a cluster, sess
 memory and end when the broker stops.
 
 A session belongs to the user who created it. Another user with the same client ID is refused with
-return code 2. Clients without a username count as one user, so each of them can take over the
+return code 2, or `0x85` with MQTT 5. Clients without a username count as one user, so each of them can take over the
 session of another one by its client ID. When a user loses a right, the subscriptions and waiting
 messages that need it are removed. When a user is deleted, the sessions are deleted too.
 
@@ -162,8 +166,18 @@ A proxy in front of plain MQTT (ports 1883 and 8883) has no such header. Its cli
 
 A right has a `topic_pattern` and an `access_level`: `read` (subscribe), `write` (publish) or
 `readwrite`. `{username}` and `{client_id}` in a pattern stand for the connected client. An admin
-has all rights. A denied subscribe gets the return code `0x80`. A denied publish is acknowledged,
-dropped and logged, because MQTT 3.1.1 has no answer for it.
+has all rights.
+
+What a client without the right gets, and the broker logs:
+
+| | MQTT 3.1.1 | MQTT 5 |
+| --- | --- | --- |
+| subscribe | code `0x80` | code `0x87` |
+| publish with QoS 1 or 2 | a normal acknowledgement, because there is no error answer | code `0x87` |
+| publish with QoS 0 | nothing | nothing |
+
+An MQTT 5 client that sends a password without a username is refused with code `0x86`, also when
+`mqtt.allow_anonymous` is on.
 
 ## database and storage
 

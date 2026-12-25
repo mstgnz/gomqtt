@@ -30,9 +30,10 @@ func (s *Server) handleConnection(conn net.Conn, ip string) {
 	writerDone := make(chan struct{})
 	graceful := false
 	defer func() {
-		c.close("reader ended") // also after a panic
+		c.close(ReasonUnspecifiedError, "panic") // without one it is closed already
 		<-writerDone
 		s.logout(c, graceful)
+		c.drain()
 	}()
 	go func() {
 		defer close(writerDone)
@@ -42,6 +43,7 @@ func (s *Server) handleConnection(conn net.Conn, ip string) {
 	slog.Info("mqtt client connected", "client", c.id, "user", c.user, "ip", ip)
 	err = s.readPackets(c, reader)
 	graceful = errors.Is(err, errDisconnect)
+	c.close(closeReason(err), "reader ended")
 	slog.Info("mqtt client gone", "client", c.id, "reason", err)
 }
 
@@ -52,42 +54,42 @@ func (s *Server) login(conn net.Conn, reader io.Reader, ip string) (*Client, err
 		return nil, err
 	}
 	packet, err := ReadPacketLimit(reader, s.config.MaxPacketSize, protocolLevel)
+	c := newClient(conn, s.config, &s.counters.sent)
+	c.ip, c.connectionID = ip, rand.Text()
+	if _, wrong := errors.AsType[*connectErrorV5](err); wrong || (err == nil && packet.isV5()) {
+		c.version = protocolLevel5
+	}
 	if err != nil {
+		s.refuseConnect(c, err)
 		return nil, err
 	}
 	if packet.PacketType != CONNECT { // MQTT-3.1.0-1
 		return nil, fmt.Errorf("first packet has type %d, not CONNECT", packet.PacketType)
 	}
 
-	c := newClient(conn, s.config, &s.counters.sent)
-	c.ip, c.connectionID = ip, rand.Text()
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
-	if code, err := s.checkConnect(ctx, c, packet); err != nil {
-		if code != ConnAccepted {
-			_ = s.sendConnAck(conn, code) // the connection closes in any case
-		}
+	if err := s.checkConnect(ctx, c, packet); err != nil {
+		s.refuseConnect(c, err)
 		return nil, err
 	}
 	if err := s.trigger(plugin.EventClientConnect, &c.publisher, nil); err != nil {
 		_ = s.trigger(plugin.EventClientDisconnect, &c.publisher, nil) // other plugins may have counted it
-		_ = s.sendConnAck(conn, ConnRefusedNotAuthorized)
+		s.refuseConnect(c, refusal{ConnRefusedNotAuthorized, err.Error()})
 		return nil, err
 	}
 
 	present, err := s.register(ctx, c, packet.CleanSession)
 	if err != nil {
 		_ = s.trigger(plugin.EventClientDisconnect, &c.publisher, nil)
-		code := byte(ConnRefusedServerUnavailable)
-		if r, ok := errors.AsType[refusal](err); ok {
-			code = r.code
-		}
-		_ = s.sendConnAck(conn, code)
+		s.refuseConnect(c, err)
 		return nil, err
 	}
 	// The writer does not run yet, so CONNACK is the first packet the client gets.
-	if err := errors.Join(s.sendPacket(conn, NewConnAckPacket(present, ConnAccepted)), conn.SetDeadline(time.Time{})); err != nil {
-		c.close("CONNACK not sent")
+	accepted := NewConnAckPacket(present, ConnAccepted)
+	accepted.Properties = s.welcome(c, packet)
+	if err := errors.Join(s.sendConnAck(c, accepted), conn.SetDeadline(time.Time{})); err != nil {
+		c.close(0, "CONNACK not sent")
 		s.logout(c, true)
 		return nil, err
 	}
@@ -95,38 +97,42 @@ func (s *Server) login(conn net.Conn, reader io.Reader, ip string) (*Client, err
 	return c, nil
 }
 
-// checkConnect fills in the client. A code of 0 with an error closes without an answer.
-func (s *Server) checkConnect(ctx context.Context, c *Client, p *Packet) (byte, error) {
-	if p.ProtocolVersion != protocolLevel {
-		return ConnRefusedUnacceptableProtocol, fmt.Errorf("protocol level %d", p.ProtocolVersion)
+// checkConnect fills in the client. The error decides about the answer, see refuseConnect.
+func (s *Server) checkConnect(ctx context.Context, c *Client, p *Packet) error {
+	if p.ProtocolVersion != c.version {
+		return refusal{ConnRefusedUnacceptableProtocol, fmt.Sprintf("protocol level %d", p.ProtocolVersion)}
 	}
 	c.id = p.ClientID
 	switch {
-	case c.id == "" && !p.CleanSession: // MQTT-3.1.3-8
-		return ConnRefusedIdentifierRejected, errors.New("empty client ID without a clean session")
+	case c.id == "" && !p.CleanSession && !c.isV5(): // MQTT-3.1.3-8 of 3.1.1
+		return refusal{ConnRefusedIdentifierRejected, "empty client ID without a clean session"}
 	case c.id == "":
 		c.id = "auto-" + rand.Text()
 	case len(c.id) > maxClientIDLength:
-		return ConnRefusedIdentifierRejected, errors.New("client ID is too long")
+		return refusal{ConnRefusedIdentifierRejected, "client ID is too long"}
 	}
 	c.keepAlive = time.Duration(p.KeepAlive) * time.Second
-	if p.CleanSession {
+	if c.isV5() {
+		if err := s.checkConnectV5(c, p); err != nil {
+			return err
+		}
+	} else if p.CleanSession {
 		c.expiry = new(uint32(0))
 	}
 
 	switch {
 	case !p.HasUsername():
 		if !s.config.AllowAnonymous {
-			return ConnRefusedNotAuthorized, errors.New("anonymous clients are not allowed")
+			return refusal{ConnRefusedNotAuthorized, "anonymous clients are not allowed"}
 		}
 	case s.services.Authenticator != nil:
 		user, err := s.services.Authenticator.Authenticate(ctx, p.Username, string(p.Password))
 		if errors.Is(err, ErrBadCredentials) {
 			s.counters.loginsRefused.Add(1)
-			return ConnRefusedBadUsernameOrPassword, err
+			return refusal{ConnRefusedBadUsernameOrPassword, err.Error()}
 		}
 		if err != nil || user == "" {
-			return ConnRefusedServerUnavailable, fmt.Errorf("login check: %w", err)
+			return refusal{ConnRefusedServerUnavailable, fmt.Sprintf("login check: %v", err)}
 		}
 		c.user = user
 		s.counters.loginsOK.Add(1)
@@ -134,33 +140,54 @@ func (s *Server) checkConnect(ctx context.Context, c *Client, p *Packet) (byte, 
 
 	if p.HasWill() {
 		if err := topic.ValidateName(p.WillTopic); err != nil {
-			return ConnAccepted, fmt.Errorf("will: %w", err)
+			return &reasonError{ReasonTopicNameInvalid, fmt.Errorf("will: %w", err)}
 		}
 		if err := s.authorizePublish(&c.publisher, p.WillTopic); err != nil {
-			return ConnRefusedNotAuthorized, fmt.Errorf("will topic %q: %w", p.WillTopic, err)
+			return refusal{ConnRefusedNotAuthorized, fmt.Sprintf("will topic %q: %v", p.WillTopic, err)}
 		}
 		c.will = &Will{
-			Message: Message{Topic: p.WillTopic, Payload: p.WillMessage, QoS: p.WillQoS, Retain: p.WillRetain, ClientID: c.id},
-			from:    c.publisher,
+			Message: Message{
+				Topic: p.WillTopic, Payload: p.WillMessage, QoS: p.WillQoS, Retain: p.WillRetain, ClientID: c.id,
+				Properties: p.WillProperties.Raw,
+			},
+			MessageExpiry: p.WillProperties.MessageExpiry,
+			Delay:         time.Duration(p.WillProperties.WillDelay) * time.Second,
+			from:          c.publisher,
 		}
 	}
-	return ConnAccepted, nil
+	return nil
 }
 
-func (s *Server) sendConnAck(conn net.Conn, code byte) error {
-	return s.sendPacket(conn, NewConnAckPacket(false, code)) // MQTT-3.2.2-4
+// refuseConnect answers a CONNECT that failed. MQTT 3.1.1 has an answer for a refusal only, any
+// other error just closes the connection.
+func (s *Server) refuseConnect(c *Client, err error) {
+	code := reasonOf(err)
+	r, refused := errors.AsType[refusal](err)
+	switch {
+	case refused && c.isV5():
+		code = connectReason(r.code)
+	case refused:
+		code = r.code
+	case !c.isV5():
+		return
+	}
+	_ = s.sendConnAck(c, NewConnAckPacket(false, code)) // the connection closes in any case
 }
 
-// sendPacket writes directly. Only the login may use it, before the writer runs.
-func (s *Server) sendPacket(conn net.Conn, p *Packet) error {
+// sendConnAck writes directly, because the writer does not run before the end of the login.
+func (s *Server) sendConnAck(c *Client, p *Packet) error {
+	p.ProtocolVersion = c.version
 	packet, err := p.Encode()
 	if err != nil {
 		return err
 	}
-	if err := conn.SetWriteDeadline(time.Now().Add(s.config.WriteTimeout)); err != nil {
+	if !c.accepts(packet) {
+		return errors.New("the client accepts no packet of this size")
+	}
+	if err := c.conn.SetWriteDeadline(time.Now().Add(s.config.WriteTimeout)); err != nil {
 		return err
 	}
-	_, err = conn.Write(packet)
+	_, err = c.conn.Write(packet)
 	return err
 }
 
@@ -189,9 +216,7 @@ func (s *Server) publishWill(will *Will) {
 	}
 	m := will.Message
 	m.Timestamp = time.Now().UTC()
-	if will.MessageExpiry != nil {
-		m.ValidUntil = m.Timestamp.Add(time.Duration(*will.MessageExpiry) * time.Second)
-	}
+	m.expireAfter(will.MessageExpiry)
 	err := s.authorizePublish(&will.from, m.Topic)
 	if err == nil {
 		err = s.publish(&will.from, m)
@@ -217,12 +242,15 @@ func (s *Server) readPackets(c *Client, reader io.Reader) error {
 	for {
 		var deadline time.Time
 		if c.keepAlive > 0 {
-			deadline = time.Now().Add(c.keepAlive + c.keepAlive/2) // MQTT-3.1.2-24
+			deadline = time.Now().Add(c.keepAlive + c.keepAlive/2) // MQTT-3.1.2-22
 		}
 		if err := c.conn.SetReadDeadline(deadline); err != nil {
 			return err
 		}
-		packet, err := ReadPacketLimit(reader, s.config.MaxPacketSize, protocolLevel)
+		if c.isClosed() { // the new deadline may have replaced the one that close has set
+			return net.ErrClosed
+		}
+		packet, err := ReadPacketLimit(reader, s.config.MaxPacketSize, c.version)
 		if err != nil {
 			return err
 		}
@@ -238,40 +266,55 @@ func (s *Server) handlePacket(c *Client, p *Packet) error {
 	case PUBLISH:
 		return s.handlePublish(c, p)
 	case PUBREL:
-		c.session.release(p.MessageID)
-		c.replyPacket(NewPubCompPacket(p.MessageID))
-	case PUBACK:
+		delete(c.receiving, p.MessageID)
+		c.replyPacket(withReason(NewPubCompPacket(p.MessageID), foundReason(c.session.release(p.MessageID))))
+	case PUBACK: // an error code ends the delivery too
 		c.session.acknowledged(p.MessageID, QoS1)
 	case PUBREC:
-		c.session.received(p.MessageID)
-		c.replyPacket(NewPubRelPacket(p.MessageID))
+		if p.ReturnCode >= ReasonUnspecifiedError {
+			c.session.refused(p.MessageID)
+			return nil
+		}
+		c.replyPacket(withReason(NewPubRelPacket(p.MessageID), foundReason(c.session.received(p.MessageID))))
 	case PUBCOMP:
 		c.session.acknowledged(p.MessageID, QoS2)
 	case SUBSCRIBE:
 		s.counters.subscribes.Add(1)
-		s.handleSubscribe(c, p)
+		return s.handleSubscribe(c, p)
 	case UNSUBSCRIBE:
 		s.counters.unsubscribes.Add(1)
-		if err := s.unsubscribe(c.session, p.Topics, false); err != nil {
-			return fmt.Errorf("unsubscribe not stored: %w", err) // there is no error answer
-		}
-		for _, filter := range p.Topics {
-			_ = s.trigger(plugin.EventUnsubscribe, &c.publisher, &Message{Topic: filter})
-		}
-		c.replyPacket(NewUnsubAckPacket(p.MessageID))
+		return s.handleUnsubscribe(c, p)
 	case PINGREQ:
 		c.replyPacket(NewPingRespPacket())
 	case DISCONNECT:
-		return errDisconnect
-	default: // a second CONNECT or a packet that only servers send
-		return fmt.Errorf("unexpected packet type %d", p.PacketType)
+		return s.handleDisconnect(c, p)
+	default: // a second CONNECT, AUTH without a method, or a packet that only servers send
+		return protocolError(fmt.Sprintf("unexpected packet type %d", p.PacketType))
 	}
 	return nil
 }
 
+// withReason sets the code of an answer. MQTT 3.1.1 leaves it out.
+func withReason(p *Packet, code byte) *Packet {
+	p.ReturnCode = code
+	return p
+}
+
+func foundReason(found bool) byte {
+	if found {
+		return ReasonSuccess
+	}
+	return ReasonPacketIDNotFound
+}
+
 func (s *Server) handlePublish(c *Client, p *Packet) error {
+	if c.isV5() {
+		if err := s.checkPublishV5(c, p); err != nil {
+			return err
+		}
+	}
 	if err := topic.ValidateName(p.TopicName); err != nil {
-		return err
+		return &reasonError{ReasonTopicNameInvalid, err}
 	}
 	if !c.wait(c.publishLimit) {
 		return net.ErrClosed
@@ -279,14 +322,15 @@ func (s *Server) handlePublish(c *Client, p *Packet) error {
 	s.counters.received[p.Qos].Add(1) // the parser refuses QoS 3
 	m := Message{
 		Topic: p.TopicName, Payload: p.Payload, QoS: p.Qos, Retain: p.Retain,
-		ClientID: c.id, Timestamp: time.Now().UTC(),
+		ClientID: c.id, Timestamp: time.Now().UTC(), Properties: p.Properties.Raw,
 	}
+	m.expireAfter(p.Properties.MessageExpiry)
 	switch p.Qos {
 	case QoS0:
 		s.acceptPublish(c, m)
 	case QoS1:
-		s.acceptPublish(c, m)
-		c.replyPacket(NewPubAckPacket(p.MessageID))
+		code := s.acceptPublish(c, m)
+		c.replyPacket(withReason(NewPubAckPacket(p.MessageID), code))
 	case QoS2:
 		// Method B of MQTT 3.1.1 section 4.3.3: the message goes out at once and its packet ID
 		// stays until PUBREL. A repeated PUBLISH only gets another PUBREC.
@@ -295,80 +339,159 @@ func (s *Server) handlePublish(c *Client, p *Packet) error {
 			return err
 		}
 		if !repeat {
-			s.acceptPublish(c, m)
+			code := s.acceptPublish(c, m)
+			if code != ReasonSuccess && c.isV5() { // there is no PUBREL, the packet ID is free again
+				c.session.release(p.MessageID)
+				c.replyPacket(withReason(NewPubRecPacket(p.MessageID), code))
+				return nil
+			}
 			c.session.delivered(p.MessageID, m)
+		}
+		if c.isV5() {
+			c.receiving[p.MessageID] = struct{}{}
 		}
 		c.replyPacket(NewPubRecPacket(p.MessageID))
 	}
 	return nil
 }
 
-// acceptPublish drops a message that is not allowed. MQTT 3.1.1 has no error answer, so the
-// client gets a normal acknowledgement (MQTT-3.3.5-2).
-func (s *Server) acceptPublish(c *Client, m Message) {
+// acceptPublish drops a message that is not allowed and returns the code for the answer. MQTT 3.1.1
+// has no error answer, so its client gets a normal acknowledgement (MQTT-3.3.5-2 of 3.1.1).
+func (s *Server) acceptPublish(c *Client, m Message) byte {
 	err := s.authorizePublish(&c.publisher, m.Topic)
 	if err == nil {
 		err = s.publish(&c.publisher, m)
 	}
 	if err != nil {
 		slog.Warn("message dropped", "client", c.id, "user", c.user, "topic", m.Topic, "error", err)
+		return ReasonNotAuthorized
 	}
+	return ReasonSuccess
 }
 
-func (s *Server) handleSubscribe(c *Client, p *Packet) {
+// requestedSubscriptions reads what a SUBSCRIBE packet asks for, one entry per filter.
+func requestedSubscriptions(p *Packet) ([]Subscription, error) {
+	subs := make([]Subscription, len(p.Topics))
+	for i, filter := range p.Topics {
+		subs[i] = Subscription{Filter: filter, QoS: p.QoSs[i]}
+		if len(p.Options) > 0 { // one per filter in MQTT 5
+			subs[i].NoLocal, subs[i].RetainAsPublished = p.Options[i].NoLocal, p.Options[i].RetainAsPublished
+		}
+		if len(p.Properties.SubscriptionIDs) > 0 {
+			subs[i].ID = p.Properties.SubscriptionIDs[0]
+		}
+		if _, _, shared := topic.SplitShared(filter); shared && subs[i].NoLocal { // MQTT-3.8.3-4
+			return nil, protocolError("No Local on a shared subscription")
+		}
+	}
+	return subs, nil
+}
+
+func (s *Server) handleSubscribe(c *Client, p *Packet) error {
+	asked, err := requestedSubscriptions(p)
+	if err != nil {
+		return err
+	}
 	codes := make([]byte, len(p.Topics))
 	refuse := func(i int, err error) {
 		slog.Warn("subscription refused", "client", c.id, "user", c.user, "filter", p.Topics[i], "error", err)
 		codes[i] = subscribeFailure
+		if c.isV5() {
+			codes[i] = reasonOf(err)
+		}
 	}
-	accepted := make(map[string]byte) // the last QoS of a filter counts
+	accepted := make(map[string]Subscription) // the last options of a filter count
+	known := make([]bool, len(p.Topics))      // the subscription was there before
 	added := 0
 	for i, filter := range p.Topics {
 		codes[i] = p.QoSs[i]
 		if !c.wait(c.subscribeLimit) {
-			return
+			return net.ErrClosed
 		}
 		if err := s.mayAdd(c, filter, p.QoSs[i]); err != nil {
 			refuse(i, err)
 			continue
 		}
-		if _, again := accepted[filter]; !again && !s.subs.has(c.session, filter) {
+		_, again := accepted[filter]
+		if known[i] = again || s.subs.has(c.session, filter); !known[i] {
 			if s.subs.countOf(c.session)+added >= maxSubscriptions {
-				refuse(i, errors.New("too many subscriptions"))
+				refuse(i, &reasonError{ReasonQuotaExceeded, errors.New("too many subscriptions")})
 				continue
 			}
 			added++
 		}
-		accepted[filter] = p.QoSs[i]
+		accepted[filter] = asked[i]
 	}
 	subs := make([]Subscription, 0, len(accepted))
 	for _, filter := range p.Topics {
-		if qos, ok := accepted[filter]; ok {
-			subs = append(subs, Subscription{Filter: filter, QoS: qos})
+		if sub, ok := accepted[filter]; ok {
+			subs = append(subs, sub)
 			delete(accepted, filter)
 		}
 	}
-	err := s.subscribe(c.session, subs)
+	err = s.subscribe(c.session, subs)
 	for i, filter := range p.Topics {
-		if codes[i] == subscribeFailure {
+		if codes[i] >= subscribeFailure {
 			continue
 		}
 		if err != nil {
 			refuse(i, err)
 		} else if denied := s.authorizeSubscribe(c.session, filter); denied != nil {
 			// RecheckUser may have run between the check and the new subscription.
-			if err := s.unsubscribe(c.session, []string{filter}, true); err != nil {
+			if _, err := s.unsubscribe(c.session, []string{filter}, true); err != nil {
 				slog.Error("ended subscription is still in the store", "client", c.id, "error", err)
 			}
-			refuse(i, denied)
+			refuse(i, &reasonError{ReasonNotAuthorized, denied})
 		}
 	}
 	c.replyPacket(NewSubAckPacket(p.MessageID, codes))
-	for i, filter := range p.Topics {
-		if codes[i] != subscribeFailure {
-			s.sendRetained(c, Subscription{Filter: filter, QoS: codes[i]})
+	for i, code := range codes {
+		if code < subscribeFailure && wantsRetained(p, i, known[i]) {
+			s.sendRetained(c, asked[i])
 		}
 	}
+	return nil
+}
+
+// wantsRetained applies the retain handling of a filter (MQTT-3.3.1-9 to MQTT-3.3.1-11). MQTT 3.1.1
+// always sends the retained messages.
+func wantsRetained(p *Packet, i int, known bool) bool {
+	if len(p.Options) == 0 {
+		return true
+	}
+	handling := p.Options[i].RetainHandling
+	return handling == 0 || (handling == 1 && !known)
+}
+
+// handleUnsubscribe closes the connection of an MQTT 3.1.1 client when the store fails, because there
+// is no error answer.
+func (s *Server) handleUnsubscribe(c *Client, p *Packet) error {
+	found, err := s.unsubscribe(c.session, p.Topics, false)
+	if err != nil {
+		slog.Error("unsubscribe not stored", "client", c.id, "error", err)
+		if !c.isV5() {
+			return fmt.Errorf("unsubscribe not stored: %w", err)
+		}
+	}
+	ack := NewUnsubAckPacket(p.MessageID)
+	ack.QoSs = make([]byte, len(p.Topics))
+	for i, filter := range p.Topics {
+		switch {
+		case !found[filter]:
+			ack.QoSs[i] = ReasonNoSubscriptionExisted
+			if topic.ValidateFilter(filter) != nil {
+				ack.QoSs[i] = ReasonTopicFilterInvalid
+			}
+		case err != nil:
+			ack.QoSs[i] = ReasonUnspecifiedError
+			continue
+		default:
+			delete(found, filter) // the same filter once more has no subscription
+		}
+		_ = s.trigger(plugin.EventUnsubscribe, &c.publisher, &Message{Topic: filter})
+	}
+	c.replyPacket(ack)
+	return nil
 }
 
 func (s *Server) authorizePublish(from *publisher, name string) error {

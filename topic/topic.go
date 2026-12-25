@@ -1,4 +1,4 @@
-// Package topic holds the MQTT 3.1.1 topic name and topic filter rules (section 4.7).
+// Package topic holds the topic name and topic filter rules, section 4.7 of MQTT 3.1.1 and MQTT 5.
 // The broker, the permission check, the storage and the plugins all use this one copy.
 package topic
 

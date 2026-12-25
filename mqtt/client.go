@@ -1,6 +1,7 @@
 package mqtt
 
 import (
+	"io"
 	"log/slog"
 	"net"
 	"runtime/debug"
@@ -16,6 +17,8 @@ import (
 type Client struct {
 	publisher
 	conn        net.Conn
+	version     byte // protocol level, 4 or 5
+	maxPacket   int  // bytes of a whole packet that the client accepts, 0 is no limit
 	keepAlive   time.Duration
 	will        *Will
 	expiry      *uint32 // of its session in seconds, nil when only the setting limits it
@@ -27,6 +30,10 @@ type Client struct {
 	publishLimit   *rate.Limiter // nil means no limit
 	subscribeLimit *rate.Limiter
 
+	// What an MQTT 5 client has sent on this connection. Only the reader uses it.
+	aliases   map[uint16]string   // topics by alias
+	receiving map[uint16]struct{} // QoS 2 packet IDs that wait for PUBREL
+
 	// Encoded packets for the writer. The reader may fill out and wait, so messages with QoS 1 and
 	// 2 have their own channel with a place for every ID.
 	out          chan []byte
@@ -34,6 +41,7 @@ type Client struct {
 	done         chan struct{}
 	gone         chan struct{} // closed when the client ID is free for the next connection
 	closeOnce    sync.Once
+	goodbye      byte // reason code of the DISCONNECT, 0 sends none; set before done is closed
 	writeTimeout time.Duration
 	maxQueue     int
 	sent         *[3]atomic.Uint64 // PUBLISH packets by QoS, shared by all clients
@@ -42,6 +50,7 @@ type Client struct {
 func newClient(conn net.Conn, config Config, sent *[3]atomic.Uint64) *Client {
 	c := &Client{
 		conn:         conn,
+		version:      protocolLevel,
 		window:       maxInflight,
 		connectedAt:  time.Now().UTC(),
 		out:          make(chan []byte, config.MaxQueue),
@@ -57,13 +66,70 @@ func newClient(conn net.Conn, config Config, sent *[3]atomic.Uint64) *Client {
 	return c
 }
 
-// close ends the connection. It never blocks, so any goroutine may call it.
-func (c *Client) close(reason string) {
+// goodbyeTime is how long a closed connection of MQTT 5 stays open at most, so that the client can
+// read why.
+const goodbyeTime = time.Second
+
+func (c *Client) isV5() bool { return c.version == protocolLevel5 }
+
+// close ends the connection. It never blocks, so any goroutine may call it. An MQTT 5 client gets a
+// DISCONNECT with the code from the writer, unless the code is 0.
+func (c *Client) close(code byte, reason string) {
 	c.closeOnce.Do(func() {
-		slog.Debug("mqtt connection closing", "client", c.id, "reason", reason)
+		slog.Debug("mqtt connection closing", "client", c.id, "code", code, "reason", reason)
+		if c.isV5() {
+			c.goodbye = code
+		}
 		close(c.done)
-		_ = c.conn.Close()
+		if c.goodbye == 0 {
+			_ = c.conn.Close()
+			return
+		}
+		time.AfterFunc(goodbyeTime, func() { _ = c.conn.Close() }) // also when the writer is stuck
+		_ = c.conn.SetReadDeadline(time.Unix(1, 0))                // wakes the reader
 	})
+}
+
+func (c *Client) isClosed() bool {
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// sayGoodbye tells an MQTT 5 client why the connection ends. It is the last packet.
+func (c *Client) sayGoodbye() {
+	if c.goodbye == 0 {
+		return
+	}
+	packet, err := (&Packet{PacketType: DISCONNECT, ProtocolVersion: c.version, ReturnCode: c.goodbye}).Encode()
+	if err != nil || !c.accepts(packet) {
+		return
+	}
+	if err := c.conn.SetWriteDeadline(time.Now().Add(goodbyeTime)); err == nil {
+		_, _ = c.conn.Write(packet)
+	}
+}
+
+// drain ends the sending side after a DISCONNECT and reads what the client still sends, until it
+// closes the connection or goodbyeTime is over. A connection that is closed with unread data is
+// reset, and the client may lose the DISCONNECT.
+func (c *Client) drain() {
+	if c.goodbye == 0 {
+		return
+	}
+	conn := c.conn
+	if ws, ok := conn.(*webSocketConn); ok { // it keeps the read error that has ended the reader
+		conn = ws.NetConn()
+	}
+	if half, ok := conn.(interface{ CloseWrite() error }); ok {
+		_ = half.CloseWrite()
+	}
+	if conn.SetReadDeadline(time.Now().Add(goodbyeTime)) == nil {
+		_, _ = io.Copy(io.Discard, conn)
+	}
 }
 
 // write sends the queued packets. A client that does not read for writeTimeout is closed.
@@ -72,12 +138,13 @@ func (c *Client) write() {
 		if r := recover(); r != nil {
 			slog.Error("mqtt writer panic", "client", c.id, "panic", r, "stack", string(debug.Stack()))
 		}
-		c.close("writer ended")
+		c.close(0, "writer ended")
 	}()
 	for {
 		var packet []byte
 		select {
 		case <-c.done:
+			c.sayGoodbye()
 			return
 		case packet = <-c.out:
 		case packet = <-c.publishes:
@@ -105,24 +172,47 @@ func (c *Client) reply(packet []byte) {
 }
 
 func (c *Client) replyPacket(p *Packet) {
+	p.ProtocolVersion = c.version
 	encoded, err := p.Encode()
 	if err != nil {
 		slog.Error("mqtt encode", "client", c.id, "type", p.PacketType, "error", err)
-		c.close("encode error")
+		c.close(ReasonUnspecifiedError, "encode error")
+		return
+	}
+	if !c.accepts(encoded) {
+		c.close(ReasonPacketTooLarge, "answer over the packet size of the client")
 		return
 	}
 	c.reply(encoded)
 }
 
-func encodePublish(m Message, id uint16, dup bool) ([]byte, error) {
-	return NewPublishPacket(m.Topic, m.Payload, m.QoS, id, dup, m.Retain).Encode()
+// accepts reports whether the packet is within the size limit of the client (MQTT-3.1.2-24).
+func (c *Client) accepts(packet []byte) bool { return c.maxPacket == 0 || len(packet) <= c.maxPacket }
+
+// encode builds the PUBLISH packet for this client. It returns false when the client cannot get the
+// message. The message then counts as delivered (MQTT-3.1.2-25).
+func (c *Client) encode(m Message, id uint16, dup bool) ([]byte, bool) {
+	p := NewPublishPacket(m.Topic, m.Payload, m.QoS, id, dup, m.Retain)
+	p.ProtocolVersion = c.version
+	if c.isV5() {
+		p.Properties = Properties{MessageExpiry: m.secondsLeft(time.Now()), Raw: m.Properties}
+	}
+	packet, err := p.Encode()
+	if err != nil {
+		slog.Error("mqtt encode", "topic", m.Topic, "error", err)
+		return nil, false
+	}
+	if !c.accepts(packet) {
+		slog.Debug("message dropped, too large for the client", "client", c.id, "topic", m.Topic, "bytes", len(packet))
+		return nil, false
+	}
+	return packet, true
 }
 
 // offer sends a message with QoS 0, or drops it when the client is slow.
 func (c *Client) offer(m Message) {
-	packet, err := encodePublish(m, 0, false)
-	if err != nil {
-		slog.Error("mqtt encode", "topic", m.Topic, "error", err)
+	packet, ok := c.encode(m, 0, false)
+	if !ok {
 		return
 	}
 	select {
@@ -139,7 +229,7 @@ func (c *Client) sendPublish(packet []byte) {
 	case c.publishes <- packet:
 	default: // only a client that acknowledges messages before it gets them comes here
 		slog.Warn("acknowledgement without a message, connection closed", "client", c.id)
-		c.close("early acknowledgement")
+		c.close(ReasonProtocolError, "early acknowledgement")
 	}
 }
 

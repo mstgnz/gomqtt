@@ -7,12 +7,12 @@
 > **Experimental: do not use this in production.** The broker is being stabilised for version 2.
 > Settings and APIs can still change.
 
-GoMQTT is a single-node MQTT 3.1.1 broker in Go with logins, topic rights, PostgreSQL or MySQL
-storage, a REST API and an admin panel.
+GoMQTT is a single-node broker for MQTT 3.1.1 and MQTT 5 in Go with logins, topic rights, PostgreSQL
+or MySQL storage, a REST API and an admin panel.
 
 ## What works
 
-**MQTT 3.1.1**
+**MQTT 3.1.1 and MQTT 5, side by side**
 
 - QoS 0, 1 and 2, retained messages, last will, keep alive
 - Persistent sessions: a client without a clean session keeps its subscriptions and gets the QoS 1
@@ -20,6 +20,15 @@ storage, a REST API and an admin panel.
 - Wildcard filters and shared subscriptions (`$share/group/filter`)
 - TCP, TLS with optional client certificates, WebSocket and WebSocket over TLS
 - Limits for connections, packet size, the queue of a slow client, and requests per second
+
+**MQTT 5 only**
+
+- Session expiry, message expiry and delayed wills, also across a restart when storage is on
+- Reason codes: a client learns why a login, a publish or a subscribe is refused, and why the broker
+  ends its connection
+- User properties, content type, response topic and correlation data go on to the subscribers
+- No Local, Retain As Published, retain handling and subscription identifiers
+- Topic aliases from the client, and flow control in both directions
 
 **Security**
 
@@ -42,7 +51,8 @@ storage, a REST API and an admin panel.
 
 | Part | State |
 | --- | --- |
-| MQTT 5 | planned. Such clients are refused with return code 1 |
+| Enhanced authentication of MQTT 5 | such a login is refused with reason code `0x8C`. Use a username and password |
+| Properties of MQTT 5 in the REST API | a message from the API has none, and the history does not show them |
 | Cluster | experimental. A message does not reach subscribers on another node. Run one node |
 
 ## Start

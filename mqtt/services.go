@@ -3,13 +3,15 @@ package mqtt
 import (
 	"context"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/mstgnz/gomqtt/v2/plugin"
 )
 
 // ErrBadCredentials is what an Authenticator returns for a wrong login. The client gets CONNACK
-// 0x04. Any other error means that the check did not work, and the client gets 0x03.
+// 0x04, or 0x86 with MQTT 5. Any other error means that the check did not work, and the client gets
+// 0x03 or 0x88.
 var ErrBadCredentials = errors.New("bad username or password")
 
 // ErrRefused is what a SessionContentStore returns for a message that it can never store.
@@ -31,9 +33,26 @@ type Message struct {
 	ValidUntil time.Time // message expiry of MQTT 5, zero means never
 }
 
+// expireAfter sets the message expiry from the timestamp on. nil means never.
+func (m *Message) expireAfter(seconds *uint32) {
+	if seconds != nil {
+		m.ValidUntil = m.Timestamp.Add(time.Duration(*seconds) * time.Second)
+	}
+}
+
 // expired reports whether the message must not be sent for the first time any more (MQTT-3.3.2-5).
 func (m *Message) expired(now time.Time) bool {
 	return !m.ValidUntil.IsZero() && !now.Before(m.ValidUntil)
+}
+
+// secondsLeft is the message expiry for a receiver (MQTT-3.3.2-6), nil without one. A started second
+// counts, so a message that did not wait keeps its value.
+func (m *Message) secondsLeft(now time.Time) *uint32 {
+	if m.ValidUntil.IsZero() {
+		return nil
+	}
+	left := max(0, m.ValidUntil.Sub(now)+time.Second-1) / time.Second
+	return new(uint32(min(left, math.MaxUint32))) //nolint:gosec // within the limits
 }
 
 // size is what the message counts in the memory of its user.

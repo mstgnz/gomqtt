@@ -655,11 +655,17 @@ func ReadPacketLimit(reader io.Reader, maxSize int, version byte) (*Packet, erro
 	// Parse according to packet type
 	switch packetType {
 	case CONNECT:
-		packet, err := parseConnect(packet, buf, flags)
+		_, err := parseConnect(packet, buf, flags)
 		if err == nil && packet.isV5() && !shortest {
-			return nil, fmt.Errorf("%w: length with needless bytes", ErrInvalidPacket)
+			err = fmt.Errorf("%w: length with needless bytes", ErrInvalidPacket)
 		}
-		return packet, err
+		if err != nil && packet.isV5() {
+			err = &connectErrorV5{err}
+		}
+		if err != nil {
+			return nil, err
+		}
+		return packet, nil
 	case CONNACK:
 		return parseConnAck(packet, buf, flags)
 	case PUBLISH:

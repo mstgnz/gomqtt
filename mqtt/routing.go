@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/maphash"
 	"log/slog"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -57,7 +58,7 @@ func (s *Server) publish(from *publisher, m Message) error {
 	for _, target := range s.subs.match(m.Topic, from) {
 		copied := m
 		copied.QoS = min(m.QoS, target.qos)
-		copied.Retain = m.Retain && target.retainAsPublished // MQTT-3.3.1-9, MQTT-3.3.1-12, MQTT-3.3.1-13
+		copied.Retain = m.Retain && target.retainAsPublished // MQTT-3.3.1-12, MQTT-3.3.1-13
 		copied.Properties = withSubscriptionIDs(m.Properties, target.ids)
 		target.session.deliver(copied)
 	}
@@ -139,12 +140,15 @@ func (s *Server) dropRetained(name string, now time.Time, stored bool) error {
 // mayAdd decides about one filter of a SUBSCRIBE packet.
 func (s *Server) mayAdd(c *Client, filter string, qos byte) error {
 	if err := topic.ValidateFilter(filter); err != nil {
-		return err
+		return &reasonError{ReasonTopicFilterInvalid, err}
 	}
 	if err := s.authorizeSubscribe(c.session, filter); err != nil {
-		return err
+		return &reasonError{ReasonNotAuthorized, err}
 	}
-	return s.trigger(plugin.EventSubscribe, &c.publisher, &Message{Topic: filter, QoS: qos})
+	if err := s.trigger(plugin.EventSubscribe, &c.publisher, &Message{Topic: filter, QoS: qos}); err != nil {
+		return &reasonError{ReasonNotAuthorized, err}
+	}
+	return nil
 }
 
 // subscribe adds all filters or, when the store fails, none.
@@ -170,33 +174,32 @@ func (s *Server) subscribe(sess *session, subs []Subscription) error {
 	return nil
 }
 
-// unsubscribe removes the filters that the session has. With force they also go when the store
-// fails.
-func (s *Server) unsubscribe(sess *session, filters []string, force bool) error {
+// unsubscribe removes the filters that the session has, and returns them. With force they also go
+// when the store fails, without it they all stay.
+func (s *Server) unsubscribe(sess *session, filters []string, force bool) (found map[string]bool, err error) {
 	unlock := s.saving.lock(sess.id)
 	defer unlock()
-	var existing []string
+	found = make(map[string]bool)
 	for _, filter := range filters {
 		if s.subs.has(sess, filter) {
-			existing = append(existing, filter)
+			found[filter] = true
 		}
 	}
-	if len(existing) == 0 {
-		return nil
+	if len(found) == 0 {
+		return found, nil
 	}
-	var err error
 	if sess.journal != nil {
 		err = s.store(func(ctx context.Context) error {
-			return s.services.Sessions.ChangeSubscriptions(ctx, sess.id, nil, existing)
+			return s.services.Sessions.ChangeSubscriptions(ctx, sess.id, nil, slices.Collect(maps.Keys(found)))
 		})
 		if err != nil && !force {
-			return err
+			return found, err
 		}
 	}
-	for _, filter := range existing {
+	for filter := range found {
 		s.removeSubscription(sess, filter)
 	}
-	return err
+	return found, err
 }
 
 func (s *Server) removeSubscription(sess *session, filter string) {
@@ -212,6 +215,9 @@ func (s *Server) sendRetained(c *Client, sub Subscription) {
 	t := target{}
 	t.include(sub)
 	for _, m := range s.retained.match(sub.Filter, time.Now()) {
+		if sub.NoLocal && m.ClientID == c.id { // MQTT-3.8.3-3
+			continue
+		}
 		m.QoS = min(m.QoS, t.qos)
 		m.Properties = withSubscriptionIDs(m.Properties, t.ids)
 		c.session.deliverRetained(c, m)
@@ -240,7 +246,7 @@ func newRetainedMessages() *retainedMessages {
 func (r *retainedMessages) set(m Message) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(m.Payload) == 0 { // MQTT-3.3.1-10
+	if len(m.Payload) == 0 { // MQTT-3.3.1-6
 		delete(r.messages, m.Topic)
 		return
 	}

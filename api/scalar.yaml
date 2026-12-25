@@ -529,7 +529,7 @@ components:
         connected_at: { type: string, format: date-time }
         last_seen: { type: string, format: date-time }
         subscriptions: { type: integer }
-        protocol_version: { type: integer }
+        protocol_version: { type: integer, enum: [4, 5], description: 4 is MQTT 3.1.1 and 5 is MQTT 5 }
         is_connected: { type: boolean }
     ClientInfo:
       type: object

@@ -38,7 +38,7 @@ type refusal struct {
 func (r refusal) Error() string { return r.reason }
 
 // register makes c the connection of its client ID and gives it a session. An older connection is
-// closed first (MQTT-3.1.4-2), and register waits until it is gone: a session never has two owners.
+// closed first (MQTT-3.1.4-3), and register waits until it is gone: a session never has two owners.
 func (s *Server) register(ctx context.Context, c *Client, clean bool) (present bool, err error) {
 	if err := s.claim(ctx, c); err != nil {
 		return false, err
@@ -58,7 +58,7 @@ func (s *Server) claim(ctx context.Context, c *Client) error {
 		if old == nil || err != nil {
 			return err
 		}
-		old.close("another connection took over the client ID")
+		old.close(ReasonSessionTakenOver, "another connection took over the client ID")
 		select {
 		case <-old.gone:
 		case <-ctx.Done():
@@ -408,7 +408,7 @@ func (s *Server) RecheckUser(user string) {
 				forbidden = append(forbidden, filter)
 			}
 		}
-		if err := s.unsubscribe(sess, forbidden, true); err != nil {
+		if _, err := s.unsubscribe(sess, forbidden, true); err != nil {
 			slog.Error("ended subscription is still in the store", "client", sess.id, "error", err)
 		}
 		sess.recheck(s.mayRead(sess))
@@ -436,7 +436,7 @@ func (s *Server) discardSession(sess *session) error {
 		return nil
 	}
 	if c := sess.abandon(); c != nil {
-		c.close("the user was deleted") // its reader ends the session
+		c.close(ReasonNotAuthorized, "the user was deleted") // its reader ends the session
 		return nil
 	}
 	_, err := s.endSession(sess, true)

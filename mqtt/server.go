@@ -296,6 +296,14 @@ func (c *countedConn) Close() error {
 	return err
 }
 
+// CloseWrite tells the peer that nothing more comes. Reading goes on.
+func (c *countedConn) CloseWrite() error {
+	if half, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return half.CloseWrite()
+	}
+	return errors.ErrUnsupported
+}
+
 func (s *Server) count(conn *countedConn, limitAddress bool) error {
 	if limitAddress && !s.connects.Allow(remoteIP(conn)) {
 		return errors.New("too many connections from one address")
@@ -382,11 +390,8 @@ func (s *Server) Stop(ctx context.Context) error {
 	for _, l := range s.listeners {
 		_ = l.Close()
 	}
-	open := slices.Collect(maps.Keys(s.conns))
 	s.mu.Unlock()
-	for _, conn := range open { // Close takes s.mu
-		_ = conn.Close()
-	}
+	s.disconnectAll()
 
 	done := make(chan struct{})
 	go func() {
@@ -406,6 +411,29 @@ func (s *Server) Stop(ctx context.Context) error {
 	}
 }
 
+// disconnectAll closes every connection, also those without a login. While MQTT 5 clients read their
+// DISCONNECT, at most for goodbyeTime, the others may wait too.
+func (s *Server) disconnectAll() {
+	wait := false
+	for _, c := range s.snapshot() { // close takes s.mu
+		c.close(ReasonServerShuttingDown, "the server is stopping")
+		wait = wait || c.isV5()
+	}
+	closeRest := func() {
+		s.mu.Lock()
+		open := slices.Collect(maps.Keys(s.conns))
+		s.mu.Unlock()
+		for _, conn := range open { // Close takes s.mu
+			_ = conn.Close()
+		}
+	}
+	if wait {
+		time.AfterFunc(goodbyeTime, closeRest)
+	} else {
+		closeRest()
+	}
+}
+
 func (s *Server) stopping() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -419,7 +447,7 @@ type ConnectedClient struct {
 	ConnectedAt     time.Time `json:"connected_at"`
 	LastSeen        time.Time `json:"last_seen"`
 	Subscriptions   int       `json:"subscriptions"`
-	ProtocolVersion byte      `json:"protocol_version"`
+	ProtocolVersion byte      `json:"protocol_version"` // 4 is MQTT 3.1.1, 5 is MQTT 5
 	IsConnected     bool      `json:"is_connected"`
 }
 
@@ -440,7 +468,7 @@ func (s *Server) ListClients() []ConnectedClient {
 	for i, c := range clients {
 		list[i] = ConnectedClient{
 			ID: c.id, Username: c.user, ConnectedAt: c.connectedAt, LastSeen: time.Unix(0, c.lastSeen.Load()).UTC(),
-			Subscriptions: s.subs.countOf(s.sessionOf(c.id)), ProtocolVersion: protocolLevel, IsConnected: true,
+			Subscriptions: s.subs.countOf(s.sessionOf(c.id)), ProtocolVersion: c.version, IsConnected: true,
 		}
 	}
 	return list
@@ -455,7 +483,7 @@ func (s *Server) DisconnectClient(clientID string) bool {
 	if c == nil {
 		return false
 	}
-	c.close("disconnected by an admin")
+	c.close(ReasonAdministrativeAction, "disconnected by an admin")
 	return true
 }
 

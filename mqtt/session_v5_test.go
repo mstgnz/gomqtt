@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// join logs a client in with settings that no 3.1.1 CONNECT can carry. After that its packets run
+// join logs a client in with exact settings and without a CONNECT packet. After that its packets run
 // through the real reader and writer.
 func join(t *testing.T, s *Server, id string, clean bool, change func(c *Client)) *testClient {
 	t.Helper()
@@ -44,12 +44,12 @@ func join(t *testing.T, s *Server, id string, clean bool, change func(c *Client)
 			c.write()
 		}()
 		err := s.readPackets(c, bufio.NewReader(conn))
-		c.close("reader ended")
+		c.close(0, "reader ended")
 		<-written
 		s.logout(c, errors.Is(err, errDisconnect))
 	}()
 	t.Cleanup(func() { _ = theirs.Close() })
-	return &testClient{t, theirs}
+	return &testClient{t: t, Conn: theirs}
 }
 
 // vanish ends the connection without a DISCONNECT and waits until the broker has noticed it.

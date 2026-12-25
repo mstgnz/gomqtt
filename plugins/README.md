@@ -41,9 +41,9 @@ broker calls `Initialize` with the settings at start and `Shutdown` at the end.
 
 | Event | When | An error |
 | --- | --- | --- |
-| `EventClientConnect` | after a successful login | refuses the client with return code 5 |
-| `EventMessagePublish` | before a message is delivered, also for wills and the REST API | drops the message. An MQTT client still gets its acknowledgement |
-| `EventSubscribe` | for each topic filter | answers `0x80` for that filter |
+| `EventClientConnect` | after a successful login | refuses the client with return code 5, or `0x87` with MQTT 5 |
+| `EventMessagePublish` | before a message is delivered, also for wills and the REST API | drops the message. An MQTT 3.1.1 client still gets its acknowledgement, an MQTT 5 client gets `0x87` |
+| `EventSubscribe` | for each topic filter | answers `0x80` for that filter, or `0x87` with MQTT 5 |
 | `EventUnsubscribe`, `EventClientDisconnect` | afterwards | is ignored |
 
 - A refusal ends the event: later plugins do not see it. A refused connect also triggers

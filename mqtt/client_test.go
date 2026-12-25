@@ -24,7 +24,7 @@ func pipeClient(t *testing.T, config Config) (*Client, net.Conn) {
 		c.write()
 	}()
 	t.Cleanup(func() {
-		c.close("test ended")
+		c.close(0, "test ended")
 		_ = theirs.Close()
 		<-done
 	})
@@ -124,7 +124,7 @@ func TestRetainedMessagesDoNotMakeAClientSlow(t *testing.T) {
 		if closed(c) {
 			t.Error("closed although no message with QoS 1 waits")
 		}
-		c.close("test ended")
+		c.close(0, "test ended")
 		<-reader
 	})
 }

@@ -114,9 +114,7 @@ func (s *session) deliverRetained(c *Client, m Message) {
 		s.enqueue(m, false)
 		return
 	}
-	if packet, err := encodePublish(m, 0, false); err != nil {
-		slog.Error("mqtt encode", "topic", m.Topic, "error", err)
-	} else {
+	if packet, ok := c.encode(m, 0, false); ok {
 		c.reply(packet)
 	}
 }
@@ -139,7 +137,7 @@ func (s *session) enqueue(m Message, live bool) {
 	} else if e.live = live; e.live {
 		if s.live >= s.client.maxQueue {
 			slog.Warn("client is too slow, connection closed", "client", s.id)
-			s.client.close("queue full")
+			s.client.close(ReasonQuotaExceeded, "queue full")
 			limit = s.maxMessages // a persistent session keeps the messages until the client is back
 		}
 		s.live++
@@ -252,9 +250,8 @@ func (s *session) send(e *entry) {
 			break
 		}
 	}
-	packet, err := encodePublish(e.Message, s.nextID, false)
-	if err != nil {
-		slog.Error("mqtt encode", "topic", e.Message.Topic, "error", err)
+	packet, ok := s.client.encode(e.Message, s.nextID, false)
+	if !ok {
 		s.forget(e)
 		return
 	}
@@ -267,14 +264,13 @@ func (s *session) send(e *entry) {
 // sendAgain repeats a message or its PUBREL on a new connection.
 func (s *session) sendAgain(e *entry) {
 	var packet []byte
-	var err error
+	ok := true
 	if e.State == MessageReleased {
-		packet, err = NewPubRelPacket(e.PacketID).Encode()
+		packet, _ = NewPubRelPacket(e.PacketID).Encode() // the same bytes in both versions, cannot fail
 	} else {
-		packet, err = encodePublish(e.Message, e.PacketID, true)
+		packet, ok = s.client.encode(e.Message, e.PacketID, true)
 	}
-	if err != nil {
-		slog.Error("mqtt encode", "topic", e.Message.Topic, "error", err)
+	if !ok {
 		delete(s.inflight, e.PacketID)
 		s.forget(e)
 		return
@@ -324,13 +320,30 @@ func (s *session) acknowledged(id uint16, qos byte) {
 	s.fill()
 }
 
-// received handles PUBREC: the client has the message, so only its ID is still needed.
-func (s *session) received(id uint16) {
+// refused handles a PUBREC with an error code: the client does not want the message, and there is no
+// PUBREL.
+func (s *session) refused(id uint16) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.inflight[id]; e != nil && e.Message.QoS == QoS2 {
+		delete(s.inflight, id)
+		s.answered(e)
+		s.forget(e)
+		s.fill()
+	}
+}
+
+// received handles PUBREC: the client has the message, so only its ID is still needed. It returns
+// false for an ID that is not in use.
+func (s *session) received(id uint16) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e := s.inflight[id]
-	if e == nil || e.Message.QoS != QoS2 || e.State == MessageReleased {
-		return
+	if e == nil || e.Message.QoS != QoS2 {
+		return false
+	}
+	if e.State == MessageReleased {
+		return true
 	}
 	s.answered(e)
 	s.memory.add(s.user, -e.size())
@@ -338,6 +351,7 @@ func (s *session) received(id uint16) {
 	e.Message.clearContent()
 	s.memory.add(s.user, e.size())
 	s.save(e)
+	return true
 }
 
 // isRepeat reports whether a QoS 2 message of the client was delivered before. An ID from the
@@ -350,7 +364,7 @@ func (s *session) isRepeat(id uint16, dup bool) (bool, error) {
 		return dup || !e.restored, nil
 	}
 	if len(s.incoming) >= maxInflight && s.memory.full(s.user) {
-		return false, errors.New("no memory for more QoS 2 messages without PUBREL")
+		return false, &reasonError{ReasonQuotaExceeded, errors.New("no memory for more QoS 2 messages without PUBREL")}
 	}
 	return false, nil
 }
@@ -372,14 +386,24 @@ func (s *session) delivered(id uint16, m Message) {
 	s.save(e)
 }
 
-// release handles PUBREL: the client may use the packet ID again.
-func (s *session) release(id uint16) {
+// release handles PUBREL: the client may use the packet ID again. It returns false for an ID that
+// was not in use.
+func (s *session) release(id uint16) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if e, ok := s.incoming[id]; ok {
+	e, ok := s.incoming[id]
+	if ok {
 		delete(s.incoming, id)
 		s.forget(e)
 	}
+	return ok
+}
+
+// setExpiry takes over the session expiry of a DISCONNECT packet.
+func (s *session) setExpiry(seconds *uint32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expiry = seconds
 }
 
 // ordered returns messages in the order of their arrival, the oldest first.

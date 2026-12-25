@@ -1,8 +1,8 @@
 # 📚 GoMQTT Code Examples
 
-Replace `NAME` and `PASSWORD` with a user of the broker that has a right to the topic. Use an MQTT 3.1.1
-client: the broker refuses MQTT 5. A web page from another address can connect only
-when `mqtt.websocket.allowed_origins` lists that address.
+Replace `NAME` and `PASSWORD` with a user of the broker that has a right to the topic. Clients can use
+MQTT 3.1.1 or MQTT 5. The examples use 3.1.1, the default of these libraries. A web page from another
+address can connect only when `mqtt.websocket.allowed_origins` lists that address.
 
 ## 📡 MQTT Client Examples
 

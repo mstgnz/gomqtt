@@ -3,7 +3,8 @@
 The cluster is experimental and off by default. **Run a single broker.** A message that is published
 on one node does not reach subscribers on another node.
 
-What works: nodes find each other with gossip, and retained messages are copied to the other nodes.
+What works: nodes find each other with gossip, and retained messages are copied to the other nodes. A
+copy has no properties and no expiry of MQTT 5, so it stays on the other nodes until it is replaced.
 
 ```json
 {

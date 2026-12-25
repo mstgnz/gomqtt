@@ -50,6 +50,7 @@ func newTestServer(t testing.TB, config Config, services Services) *Server {
 type testClient struct {
 	t testing.TB
 	net.Conn
+	version byte // 0 is MQTT 3.1.1
 }
 
 func dial(t testing.TB, s *Server) *testClient {
@@ -59,7 +60,7 @@ func dial(t testing.TB, s *Server) *testClient {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	return &testClient{t, conn}
+	return &testClient{t: t, Conn: conn}
 }
 
 func connect(t testing.TB, s *Server, id string) *testClient {
@@ -79,6 +80,9 @@ func (c *testClient) login(p *Packet, want byte) {
 
 func (c *testClient) send(p *Packet) {
 	c.t.Helper()
+	if p.PacketType != CONNECT {
+		p.ProtocolVersion = c.version
+	}
 	encoded, err := p.Encode()
 	if err != nil {
 		c.t.Fatal(err)
@@ -96,7 +100,7 @@ func (c *testClient) sendRaw(b ...byte) {
 func (c *testClient) expect(packetType byte) *Packet {
 	c.t.Helper()
 	_ = c.SetReadDeadline(time.Now().Add(testTimeout))
-	p, err := ReadPacket(c)
+	p, err := ReadPacketLimit(c, maxRemainingLength, c.version)
 	if err != nil {
 		c.t.Fatalf("waiting for packet type %d: %v", packetType, err)
 	}
